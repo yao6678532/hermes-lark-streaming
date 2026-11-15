@@ -389,6 +389,116 @@ def test_code_block_images_and_atomic_footer_survive_byte_projection():
     assert not any(lookup(p, "details") or lookup(p, "run_details_divider") for p in parts[:-1])
 
 
+def with_footer(nodes, text):
+    return {
+        "schema": "2.0",
+        "config": {"streaming_mode": False},
+        "body": {"elements": [
+            *deepcopy(nodes),
+            {"tag": "hr", "element_id": "run_details_divider"},
+            {"tag": "markdown", "element_id": "details", "content": text},
+        ]},
+    }
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_footer_reflows_into_two_cards_instead_of_becoming_a_third_card(streaming):
+    nodes = [{"tag": "markdown", "element_id": f"body{i}", "content": str(i) * 11000} for i in range(3)]
+    original = with_footer(nodes, "f" * 16000)
+    original["config"]["streaming_mode"] = streaming
+    before = deepcopy(original)
+    parts = partition_card(original)
+    assert len(parts) == 2  # Both body-only chunks fit; the old algorithm added a third footer-only card.
+    assert original == before
+    for node in nodes:
+        assert "".join((lookup(p, node["element_id"]) or {}).get("content", "") for p in parts) == node["content"]
+    assert lookup(parts[-1], "body2") and lookup(parts[-1], "details")["content"] == "f" * 16000
+    assert not lookup(parts[0], "details") and not lookup(parts[0], "run_details_divider")
+    assert all(serialized_size(p) <= 27000 for p in parts)
+    for part in parts:
+        sealed = deepcopy(part)
+        sealed["config"]["streaming_mode"] = False
+        assert serialized_size(sealed) <= 27000
+
+
+@pytest.mark.parametrize("kind", ["plain", "reasoning", "tool", "code"])
+def test_overflowing_footer_keeps_real_body_content_without_changing_panel_style(kind):
+    text = "汉😀" * 3500 if kind != "code" else "```python\n" + "print('中文😀')\n" * 1100 + "```\n"
+    node = {"tag": "markdown", "element_id": "payload", "content": text}
+    if kind == "reasoning":
+        node = {
+            "tag": "collapsible_panel", "element_id": "reasoning", "expanded": False,
+            "header": {"title": {"tag": "plain_text", "content": "💭 思考"}},
+            "elements": [node],
+        }
+    elif kind == "tool":
+        node = {
+            "tag": "collapsible_panel", "element_id": "tools", "expanded": False,
+            "elements": [{"tag": "div", "element_id": "payload", "text": {"tag": "lark_md", "content": text}}],
+        }
+    original = with_footer([node], "页脚" * 1500)
+    parts = partition_card(original)
+    assert len(parts) == 2
+    outputs = []
+    for part in parts:
+        assert serialized_size(part) <= 27000
+        fragment = lookup(part, "payload")
+        assert fragment is not None  # Never a footer-only card when text can share its capacity.
+        chunk = fragment.get("content", fragment.get("text", {}).get("content"))
+        if kind == "code":
+            assert chunk.startswith("```python\n") and chunk.rstrip().endswith("```")
+            chunk = chunk[len("```python\n") : chunk.rfind("```")].strip("\n")
+        outputs.append(chunk)
+        if kind in ("reasoning", "tool"):
+            panel = lookup(part, node["element_id"])
+            assert panel["tag"] == node["tag"] and panel["expanded"] is False
+            if "header" in node:
+                assert panel["header"] == node["header"]
+    if kind == "code":
+        assert "\n".join(outputs) + "\n" == "print('中文😀')\n" * 1100
+    else:
+        assert "".join(outputs) == text
+    assert lookup(parts[-1], "details")["content"] == "页脚" * 1500
+    assert not lookup(parts[0], "details")
+
+
+@pytest.mark.asyncio
+async def test_late_background_footer_growth_reflows_without_an_extra_footer_only_message():
+    server = Server()
+    client = client_for(server)
+    nodes = [{"tag": "markdown", "element_id": f"body{i}", "content": str(i) * 11000} for i in range(3)]
+    original = with_footer(nodes, "Tokens Context Quota")
+    ident = await client.cardkit_create(original)
+    await client.reply_card_by_id("anchor", ident)
+    doc = client.mutations.documents[ident]
+    assert len(doc.parts) == len(server.messages) == 2
+    footer = "Memory updated · Skill updated\n" * 540
+    await client.cardkit_batch_update(ident, [{
+        "action": "partial_update_element",
+        "params": {"element_id": "details", "partial_element": {"content": footer}},
+    }])
+    assert len(doc.parts) == len(server.messages) == 2
+    for node in nodes:
+        assert "".join((lookup(server.cards[p], node["element_id"]) or {}).get("content", "")
+                       for p in doc.parts) == node["content"]
+    assert lookup(server.cards[doc.parts[-1]], "body2")
+    assert lookup(server.cards[doc.parts[-1]], "details")["content"] == footer
+    assert all(serialized_size(server.cards[p]) <= 27000 for p in doc.parts)
+    assert not lookup(server.cards[doc.parts[0]], "details")
+
+
+def test_atomic_body_and_oversized_footer_fail_without_dropping_content():
+    image = {"tag": "img", "element_id": "picture", "img_key": "key",
+             "alt": {"tag": "plain_text", "content": "x" * 1500}}
+    original = with_footer([image], "f" * 500)
+    parts = partition_card(original, budget=2000)
+    assert len(parts) == 2 and lookup(parts[0], "picture") == image
+    assert lookup(parts[-1], "details")["content"] == "f" * 500
+    assert all(serialized_size(p) <= 2000 for p in parts)
+    with pytest.raises(ValueError, match="footer exceeds"):
+        partition_card(with_footer([image], "f" * 2100), budget=2000)
+
+
 @pytest.mark.asyncio
 async def test_same_card_serializes_foreground_and_late_footer_writes():
     server = Server()

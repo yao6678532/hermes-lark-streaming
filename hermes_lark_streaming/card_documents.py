@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
@@ -156,6 +156,131 @@ def _split_node(node: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     return left, right
 
 
+def _split_at(text: str, cut: int) -> tuple[str, str]:
+    """Split at a measured offset, preserving an open Markdown code fence."""
+    fence = None
+    for line in text[:cut].splitlines(keepends=True):
+        match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)", line)
+        if match:
+            marker, info = match.groups()
+            if fence is None:
+                fence = (marker, info.rstrip())
+            elif marker[0] == fence[0][0] and len(marker) >= len(fence[0]) and not info.strip():
+                fence = None
+    if fence is not None:
+        marker, info = fence
+        return text[:cut] + "\n" + marker, marker + info + "\n" + text[cut:]
+    return text[:cut], text[cut:]
+
+
+def _split_suffix_to_fit(
+    node: dict[str, Any], fits: Callable[[dict[str, Any]], bool]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Keep the largest fitting suffix, preferring whole tool steps/paragraphs."""
+    for key in ("elements", "columns"):
+        children = node.get(key)
+        if not isinstance(children, list) or not children:
+            continue
+        left, right = deepcopy(node), deepcopy(node)
+        low, high, count = 1, len(children) - 1, 0
+        while low <= high:
+            middle = (low + high) // 2
+            right[key] = deepcopy(children[-middle:])
+            if fits(right):
+                count, low = middle, middle + 1
+            else:
+                high = middle - 1
+        if count:
+            left[key], right[key] = deepcopy(children[:-count]), deepcopy(children[-count:])
+            return left, right
+
+        def fits_child(child: dict[str, Any], key: str = key) -> bool:
+            probe = {**node, key: [child]}
+            return fits(probe)
+
+        a, b = _split_suffix_to_fit(children[-1], fits_child)
+        left[key], right[key] = [*deepcopy(children[:-1]), a], [b]
+        return left, right
+    if isinstance(node.get("text"), dict):
+        a, b = _split_suffix_to_fit(node["text"], lambda text: fits({**node, "text": text}))
+        return {**deepcopy(node), "text": a}, {**deepcopy(node), "text": b}
+    text = node.get("content")
+    if not isinstance(text, str) or len(text) < 2:
+        raise ValueError("No body fragment fits beside the card footer")
+
+    def parts(cut: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        left, right = deepcopy(node), deepcopy(node)
+        left["content"], right["content"] = _split_at(text, cut)
+        for language, translated in node.get("i18n_content", {}).items():
+            offset = round(len(translated) * cut / len(text))
+            left["i18n_content"][language], right["i18n_content"][language] = _split_at(translated, offset)
+        return left, right
+
+    low, high, cut = 1, len(text) - 1, None
+    while low <= high:
+        middle = (low + high) // 2
+        if fits(parts(middle)[1]):
+            cut, high = middle, middle - 1
+        else:
+            low = middle + 1
+    if cut is None:
+        raise ValueError("No body fragment fits beside the card footer")
+    # Prefer a nearby paragraph, then a line boundary, without halving a long block.
+    end = cut + max(1, (len(text) - cut) // 4)
+    for separator in ("\n\n", "\n"):
+        boundary = text.find(separator, cut, end)
+        if boundary >= 0:
+            candidate = parts(boundary + len(separator))
+            if fits(candidate[1]):
+                return candidate
+    return parts(cut)
+
+
+def _pack_footer_with_body(
+    base: dict[str, Any], nodes: list[dict[str, Any]], tail: list[dict[str, Any]],
+    *, budget: int, content_budget: int,
+) -> list[list[dict[str, Any]]]:
+    """Reflow from the footer backwards before emitting a footer-only card."""
+    chunks: list[list[dict[str, Any]]] = [list(tail)]
+    pending = list(nodes)
+    has_body = False
+    while pending:
+        node = pending.pop()
+        limit = budget if len(chunks) == 1 else content_budget
+
+        def fits(part: dict[str, Any], limit: int = limit) -> bool:
+            probe = {**base, "body": {**base["body"], "elements": [part, *chunks[-1]]}}
+            if base.get("config", {}).get("streaming_mode"):
+                # false is one byte longer than true; sealed physical cards must
+                # also fit when an active logical snapshot is projected onto them.
+                probe["config"] = {**base["config"], "streaming_mode": False}
+            return serialized_size(probe) <= limit
+
+        if fits(node):
+            chunks[-1].insert(0, node)
+            has_body = True
+        elif has_body:
+            chunks.append([])
+            has_body = False
+            pending.append(node)
+        else:
+            try:
+                left, right = _split_suffix_to_fit(node, fits)
+            except ValueError:
+                if len(chunks) != 1:
+                    raise
+                # An atomic image/button may genuinely not fit beside this footer.
+                chunks.append([])
+                pending.append(node)
+                continue
+            chunks[-1].insert(0, right)
+            # Keep fragments with the same element IDs on separate physical cards.
+            chunks.append([])
+            has_body = False
+            pending.append(left)
+    return [chunk for chunk in reversed(chunks) if chunk]
+
+
 def needs_partition(card: dict[str, Any]) -> bool:
     reserve = 2048 if card.get("config", {}).get("streaming_mode") else 0
     return serialized_size(card) > CARD_BYTE_BUDGET - reserve
@@ -204,8 +329,9 @@ def partition_card(card: dict[str, Any], *, budget: int = CARD_BYTE_BUDGET) -> l
     probe = deepcopy(base)
     probe["body"]["elements"] = [*chunks[-1], *tail]
     if serialized_size(probe) > budget:
-        chunks.append([])
-    chunks[-1].extend(tail)
+        chunks = _pack_footer_with_body(base, nodes[:tail_index], tail, budget=budget, content_budget=content_budget)
+    else:
+        chunks[-1].extend(tail)
     result = []
     for index, chunk in enumerate(chunks):
         part = deepcopy(base)
