@@ -487,6 +487,64 @@ async def test_late_background_footer_growth_reflows_without_an_extra_footer_onl
     assert not lookup(server.cards[doc.parts[0]], "details")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,tools", [("compact", 1), ("compact", 4), ("full", 1)])
+async def test_native_large_success_results_only_split_full_mode_and_survive_in_raw_state(tmp_path, mode, tools):
+    from hermes_lark_streaming.controller import StreamCardController
+    from hermes_lark_streaming.native_bridge import NativeBridge
+
+    (tmp_path / "config.yaml").write_text(
+        "streaming: {enabled: true, reasoning_mode: merged}\n"
+        "feishu: {app_id: offline, app_secret: offline}\n"
+        "display: {platforms: {feishu: {show_reasoning: true, show_tool_detail: true, tool_detail_mode: "
+        + mode + "}}}\n"
+    )
+    server = Server()
+    client = client_for(server)
+    ctrl = StreamCardController(tmp_path)
+    ctrl._initialized = True
+    ctrl._loop = asyncio.get_running_loop()
+    ctrl._client = client
+    bridge = NativeBridge(ctrl)
+    source = SimpleNamespace(chat_id="chat", user_id="owner", user_id_alt=None)
+    event = SimpleNamespace(message_id="large-tool-round", reply_to_message_id=None, source=source)
+    turn = bridge.admit(event, "session")
+    turn.model = "offline-contract"
+    result = json.dumps({"content": "TOOL_RESULT_SENTINEL " + "x" * 55700})
+    with patch.object(ctrl, "_schedule_flush"):
+        for iteration in range(1, tools + 1):
+            await bridge.observe("start", "session", {"api_call_count": iteration, "turn_id": "run"})
+            await bridge.observe("usage", "session", {
+                "api_call_count": iteration, "api_request_id": str(iteration), "turn_id": "run",
+                "_reasoning": f"Reasoning step {iteration}", "usage": {"input_tokens": 1, "output_tokens": 1},
+            })
+            await bridge.observe("tool_start", "session", {
+                "turn_id": "run", "tool_name": "skill_view", "args": {"description": "Load skill"},
+            })
+            session = ctrl._sessions[turn.message_id]
+            await session.flush.flush_now(lambda session=session: ctrl._do_flush(session))
+            await bridge.observe("tool_end", "session", {
+                "turn_id": "run", "tool_name": "skill_view", "result": result,
+            })
+            await session.flush.flush_now(lambda session=session: ctrl._do_flush(session))
+            await session.flush.wait_for_flush()
+            if mode == "compact":
+                assert len(server.cards) == len(server.messages) == 1
+                assert "TOOL_RESULT_SENTINEL" not in json.dumps(server.cards)
+            assert all(step["output"] == result for step in session.tool_use.build_display_steps())
+        raw_steps = session.tool_use.build_display_steps()
+        await bridge.frame(turn, "Final answer", stream_id="final-answer", finalize=True)
+        assert await bridge.complete(turn)
+    doc = client.mutations.documents[turn.card_entity_id]
+    assert doc.closed and len(server.messages) == len(doc.parts)
+    assert len(doc.parts) == 1 if mode == "compact" else len(doc.parts) > 1
+    assert ("TOOL_RESULT_SENTINEL" in json.dumps(doc.card)) == (mode == "full")
+    assert all(step["output"] == result and step["result_block"] is not None for step in raw_steps)
+    assert "Final answer" in json.dumps(doc.card) and "Reasoning step" in json.dumps(doc.card)
+    assert lookup(server.cards[doc.parts[-1]], "run_details_divider") is not None
+    assert all(serialized_size(server.cards[p]) <= 27000 for p in doc.parts)
+
+
 def test_atomic_body_and_oversized_footer_fail_without_dropping_content():
     image = {"tag": "img", "element_id": "picture", "img_key": "key",
              "alt": {"tag": "plain_text", "content": "x" * 1500}}

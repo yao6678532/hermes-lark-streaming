@@ -51,6 +51,7 @@ class ToolPanelSnapshot:
     success_results_visible: bool
     total_failed_count: int
     estimated_elements: int
+    configured_success_results_visible: bool = True
     windowed: bool = False
 
     @property
@@ -59,7 +60,10 @@ class ToolPanelSnapshot:
 
     @property
     def degraded(self) -> bool:
-        return self.windowed or self.mode != self.configured_mode or not self.success_results_visible
+        return (
+            self.windowed or self.mode != self.configured_mode
+            or (self.configured_success_results_visible and not self.success_results_visible)
+        )
 
 
 def estimate_tool_snapshot_elements(snapshot: ToolPanelSnapshot) -> int:
@@ -104,6 +108,7 @@ def project_tool_panel(
         if show_tool_detail
         else ToolPresentationMode.TITLE_ONLY
     )
+    configured_results_visible = tool_detail_mode != "compact"
 
     candidates: list[tuple[ToolPresentationMode, bool]] = []
     if configured_mode == ToolPresentationMode.FULL:
@@ -115,20 +120,19 @@ def project_tool_panel(
         ])
     elif configured_mode == ToolPresentationMode.COMPACT:
         candidates.extend([
-            (ToolPresentationMode.COMPACT, True),
             (ToolPresentationMode.COMPACT, False),
             (ToolPresentationMode.TITLE_ONLY, False),
         ])
     else:
-        candidates.extend([
-            (ToolPresentationMode.TITLE_ONLY, True),
-            (ToolPresentationMode.TITLE_ONLY, False),
-        ])
+        candidates.append((ToolPresentationMode.TITLE_ONLY, configured_results_visible))
+        if configured_results_visible:
+            candidates.append((ToolPresentationMode.TITLE_ONLY, False))
 
     for mode, success_results_visible in candidates:
         snapshot = _tool_snapshot(
             all_steps,
             configured_mode=configured_mode,
+            configured_success_results_visible=configured_results_visible,
             mode=mode,
             success_results_visible=success_results_visible,
         )
@@ -140,6 +144,7 @@ def project_tool_panel(
     return _windowed_tool_snapshot(
         all_steps,
         configured_mode=configured_mode,
+        configured_success_results_visible=configured_results_visible,
         element_budget=element_budget,
     )
 
@@ -150,6 +155,7 @@ def _tool_snapshot(
     configured_mode: ToolPresentationMode,
     mode: ToolPresentationMode,
     success_results_visible: bool,
+    configured_success_results_visible: bool = True,
     total_steps: int | None = None,
     windowed: bool = False,
 ) -> ToolPanelSnapshot:
@@ -160,6 +166,9 @@ def _tool_snapshot(
         step = cast(ToolDisplayStep, dict(original))
         if not success_results_visible and step.get("status") == "success":
             step["result_block"] = None
+            step["output"] = ""
+            if step.get("detail_is_output"):
+                step["detail"] = ""
         projected_steps.append(step)
     provisional = ToolPanelSnapshot(
         steps=tuple(projected_steps),
@@ -169,6 +178,7 @@ def _tool_snapshot(
         show_tool_detail=show_detail,
         tool_detail_mode=detail_mode,
         success_results_visible=success_results_visible,
+        configured_success_results_visible=configured_success_results_visible,
         total_failed_count=sum(step.get("status") == "error" for step in all_steps),
         estimated_elements=0,
         windowed=windowed,
@@ -183,6 +193,7 @@ def _windowed_tool_snapshot(
     *,
     configured_mode: ToolPresentationMode,
     element_budget: int,
+    configured_success_results_visible: bool = True,
 ) -> ToolPanelSnapshot:
     priority = sorted(
         range(len(all_steps)),
@@ -200,6 +211,7 @@ def _windowed_tool_snapshot(
             configured_mode=configured_mode,
             mode=ToolPresentationMode.TITLE_ONLY,
             success_results_visible=False,
+            configured_success_results_visible=configured_success_results_visible,
             total_steps=len(all_steps),
             windowed=True,
         )
@@ -211,6 +223,7 @@ def _windowed_tool_snapshot(
         configured_mode=configured_mode,
         mode=ToolPresentationMode.TITLE_ONLY,
         success_results_visible=False,
+        configured_success_results_visible=configured_success_results_visible,
         total_steps=len(all_steps),
         windowed=True,
     )

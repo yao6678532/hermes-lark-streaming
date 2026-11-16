@@ -1,0 +1,44 @@
+{
+  "scenario": "Original large skill_view result",
+  "original_result_characters": 55742,
+  "previous_card_count": 6,
+  "fixed_card_count": 1,
+  "fixed_final_json_bytes": 4218,
+  "timeline": [
+    {
+      "event": "tool_start:skill_view",
+      "messages": 1,
+      "created_cards": 1,
+      "logical_bytes": 2109,
+      "physical_bytes": [
+        2109
+      ],
+      "partitioned": false,
+      "closed": false
+    },
+    {
+      "event": "tool_end:skill_view",
+      "messages": 1,
+      "created_cards": 1,
+      "logical_bytes": 2108,
+      "physical_bytes": [
+        2108
+      ],
+      "partitioned": false,
+      "closed": false
+    },
+    {
+      "event": "complete",
+      "messages": 1,
+      "created_cards": 1,
+      "logical_bytes": 4218,
+      "physical_bytes": [
+        4218
+      ],
+      "partitioned": false,
+      "closed": true
+    }
+  ],
+  "network_calls": 0,
+  "live_model_or_feishu_test_requests": false
+}

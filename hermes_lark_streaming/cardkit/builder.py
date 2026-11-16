@@ -286,7 +286,7 @@ def _build_tool_step_elements(
     )
     if detail:
         elements.append(detail)
-    output = _build_tool_step_output(step)
+    output = _build_tool_step_output(step, tool_detail_mode=tool_detail_mode)
     if output:
         elements.append(output)
     return elements
@@ -350,7 +350,7 @@ def _build_tool_step_detail(
     }
 
 
-def _build_tool_step_output(step: ToolDisplayStep) -> dict | None:
+def _build_tool_step_output(step: ToolDisplayStep, *, tool_detail_mode: str = "full") -> dict | None:
     error_block = step.get("error_block")
     result_block = step.get("result_block")
 
@@ -361,7 +361,7 @@ def _build_tool_step_output(step: ToolDisplayStep) -> dict | None:
             error_block.get("fenced")
             or _format_code_block(error_block.get("content", ""), error_block.get("language", "text"))
         )
-    elif result_block:
+    elif result_block and not (tool_detail_mode == "compact" and step.get("status") == "success"):
         lines.append("**Result**")
         lines.append(
             result_block.get("fenced")

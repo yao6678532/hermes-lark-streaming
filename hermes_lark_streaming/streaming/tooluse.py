@@ -9,7 +9,7 @@ import shlex
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 
 class ToolStatus(StrEnum):
@@ -35,6 +35,7 @@ class ToolDisplayStep(TypedDict):
     elapsed_ms: float
     result_block: ToolBlock | None
     error_block: ToolBlock | None
+    detail_is_output: NotRequired[bool]
 
 
 @dataclass
@@ -48,6 +49,7 @@ class ToolStep:
     error_block: ToolBlock | None = None
     started_at: float = 0.0
     elapsed_ms: float = 0.0
+    detail_is_output: bool = False
 
 
 @dataclass
@@ -300,6 +302,10 @@ def tool_detail_for_display(
     """Apply the current detail visibility/mode to a sanitized display step."""
     if not show_detail:
         return ""
+    if mode == "compact" and step.get("detail_is_output"):
+        # A terminal event without its start carries output as fallback detail.
+        # Compact must not render that result through a different field.
+        return ""
     detail = step.get("detail", "").strip()
     if not detail:
         return ""
@@ -518,6 +524,7 @@ class ToolUseTracker:
                 name=name,
                 status=ToolStatus.ERROR if error else ToolStatus.SUCCESS,
                 detail=error or output,
+                detail_is_output=True,
                 output=output,
                 error=error,
                 started_at=time.time(),
@@ -536,18 +543,19 @@ class ToolUseTracker:
             base_title = desc["title"] if desc else _humanize_tool_name(s.name)
             sanitizer = desc.get("sanitizer") if desc else None
             detail = _sanitize_detail(s.detail, sanitizer)
-            steps.append(
-                {
-                    "name": s.name,
-                    "title": base_title,
-                    "status": s.status.value,
-                    "detail": detail,
-                    "output": s.output,
-                    "error": s.error,
-                    "icon": desc["icon"] if desc else "setting_outlined",
-                    "elapsed_ms": s.elapsed_ms,
-                    "result_block": None if (desc and desc.get("no_result")) else s.result_block,
-                    "error_block": s.error_block,
-                }
-            )
+            step: ToolDisplayStep = {
+                "name": s.name,
+                "title": base_title,
+                "status": s.status.value,
+                "detail": detail,
+                "output": s.output,
+                "error": s.error,
+                "icon": desc["icon"] if desc else "setting_outlined",
+                "elapsed_ms": s.elapsed_ms,
+                "result_block": None if (desc and desc.get("no_result")) else s.result_block,
+                "error_block": s.error_block,
+            }
+            if s.detail_is_output:
+                step["detail_is_output"] = True
+            steps.append(step)
         return steps

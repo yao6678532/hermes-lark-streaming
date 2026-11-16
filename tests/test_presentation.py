@@ -234,7 +234,7 @@ def test_final_tool_refresh_only_allows_running_or_error_state_transitions() -> 
     assert state.needs_final_refresh(("success", "success")) is True
 
 
-def test_configured_compact_preserves_results_when_it_fits() -> None:
+def test_configured_compact_omits_success_results_even_when_they_fit() -> None:
     tracker = ToolUseTracker()
     tracker.record_start("exec", "command")
     tracker.record_end("exec", output="result")
@@ -248,8 +248,10 @@ def test_configured_compact_preserves_results_when_it_fits() -> None:
 
     assert snapshot.mode == ToolPresentationMode.COMPACT
     assert snapshot.degraded is False
-    assert snapshot.success_results_visible is True
-    assert snapshot.steps[0]["result_block"] is not None
+    assert snapshot.success_results_visible is False
+    assert snapshot.steps[0]["result_block"] is None
+    assert snapshot.steps[0]["output"] == ""
+    assert tracker.build_display_steps()[0]["output"] == "result"
 
 
 def test_hidden_detail_preserves_results_when_it_fits() -> None:
@@ -270,7 +272,19 @@ def test_hidden_detail_preserves_results_when_it_fits() -> None:
     assert snapshot.steps[0]["result_block"] is not None
 
 
-def test_compact_overflow_hides_results_without_mutating_the_source() -> None:
+def test_compact_result_policy_also_applies_when_input_detail_is_hidden() -> None:
+    tracker = ToolUseTracker()
+    tracker.record_start("skill_view", "input")
+    tracker.record_end("skill_view", output="raw-result")
+    snapshot = project_tool_panel(
+        tracker.build_display_steps(), show_tool_detail=False, tool_detail_mode="compact", element_budget=20,
+    )
+    assert not snapshot.degraded and not snapshot.show_tool_detail
+    assert not snapshot.success_results_visible and snapshot.steps[0]["result_block"] is None
+    assert tracker.build_display_steps()[0]["output"] == "raw-result"
+
+
+def test_compact_result_policy_is_not_budget_degradation_and_keeps_source() -> None:
     tracker = ToolUseTracker()
     for index in range(10):
         tracker.record_start("exec", f"command-{index}")
@@ -284,10 +298,57 @@ def test_compact_overflow_hides_results_without_mutating_the_source() -> None:
         element_budget=55,
     )
 
-    assert snapshot.degraded is True
+    assert snapshot.degraded is False
     assert snapshot.success_results_visible is False
     assert all(step["result_block"] is None for step in snapshot.steps)
     assert all(step["result_block"] is not None for step in source)
+
+
+def test_compact_still_degrades_to_titles_when_input_details_overflow() -> None:
+    tracker = ToolUseTracker()
+    for index in range(10):
+        tracker.record_start("skill_view", f"input-{index}")
+        tracker.record_end("skill_view", output="large-result" * 10000)
+    snapshot = project_tool_panel(
+        tracker.build_display_steps(), show_tool_detail=True, tool_detail_mode="compact", element_budget=35,
+    )
+    assert snapshot.mode == ToolPresentationMode.TITLE_ONLY and snapshot.degraded
+    assert snapshot.estimated_elements <= 35
+    assert not snapshot.success_results_visible
+
+
+def test_compact_orphan_end_never_leaks_result_through_detail_and_full_keeps_it() -> None:
+    tracker = ToolUseTracker()
+    tracker.record_start("unrelated", "still-running")
+    payload = "ORPHAN_RESULT_CONTENT " * 5000
+    tracker.record_end("skill_view", output=payload)
+    source = tracker.build_display_steps()
+    assert source[1]["detail_is_output"] is True
+    compact = project_tool_panel(source, show_tool_detail=True, tool_detail_mode="compact", element_budget=100)
+    full = project_tool_panel(source, show_tool_detail=True, tool_detail_mode="full", element_budget=100)
+    for snapshot in (compact, full):
+        panel = _build_tool_panel(
+            list(snapshot.steps), show_tool_detail=snapshot.show_tool_detail,
+            tool_detail_mode=snapshot.tool_detail_mode,
+        )
+        assert ("ORPHAN_RESULT_CONTENT" in str(panel)) == (snapshot.mode == ToolPresentationMode.FULL)
+        assert _rendered_tool_panel_element_count(panel) == snapshot.estimated_elements
+    assert source == tracker.build_display_steps()
+    assert full.steps[1]["detail"] == full.steps[1]["output"] == payload
+    assert "ORPHAN_RESULT_CONTENT" not in str(_build_tool_panel(source, tool_detail_mode="compact"))
+
+
+def test_compact_retains_error_diagnostics_and_input_detail() -> None:
+    tracker = ToolUseTracker()
+    tracker.record_start("terminal", "python3 /tmp/check.py --payload secret-text")
+    tracker.record_end("terminal", error="Cannot connect to service")
+    source = tracker.build_display_steps()
+    snapshot = project_tool_panel(source, show_tool_detail=True, tool_detail_mode="compact", element_budget=100)
+    panel = _build_tool_panel(list(snapshot.steps), tool_detail_mode=snapshot.tool_detail_mode)
+    assert "Cannot connect to service" in str(panel)
+    assert "check.py" in str(panel) and "secret-text" not in str(panel)
+    assert source == tracker.build_display_steps()
+    assert _rendered_tool_panel_element_count(panel) == snapshot.estimated_elements
 
 
 def test_window_title_uses_total_failure_count_not_rendered_subset() -> None:
