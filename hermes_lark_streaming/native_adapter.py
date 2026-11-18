@@ -16,7 +16,12 @@ from plugins.platforms.feishu import adapter as builtin  # type: ignore[import-n
 
 from .card_mutations import MUTATION_SCOPE, SHUTDOWN_WRITES
 from .cardkit.builder import build_background_card, build_cron_card
-from .cardkit.interaction_builder import CommandCardStatus, build_approval_card, restyle_command_card
+from .cardkit.interaction_builder import (
+    COMMAND_SELECT_ACTION,
+    CommandCardStatus,
+    build_approval_card,
+    restyle_command_card,
+)
 from .config import Config
 from .controller import get_controller
 from .feishu import DeliveryUncertain, FeishuClient, FeishuClientConfig
@@ -463,16 +468,34 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
         task.add_done_callback(self.card_tasks.discard)
         task.add_done_callback(self.cards._on_bg_task_done)
 
-    def _command_card_style(self, card: dict[str, Any], status: CommandCardStatus) -> dict[str, Any]:
+    def _command_card_style(
+        self, card: dict[str, Any], status: CommandCardStatus, *, compact_choices: bool = False,
+    ) -> dict[str, Any]:
         # SDK callback threads need the owning profile, just like async sends.
         with profile_scope(self._profile_home):
-            return restyle_command_card(card, status=status) if self.cards.enabled else card
+            if not self.cards.enabled:
+                return card
+            return restyle_command_card(card, status=status, compact_choices=compact_choices)
 
     def _picker_card(
         self, header: str, template: str, body: str, *, actions: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         card = super()._picker_card(header, template, body, actions=actions)
-        return self._command_card_style(card, "pending" if actions else "selected")
+        return self._command_card_style(card, "pending" if actions else "selected", compact_choices=True)
+
+    def _handle_choice_picker_card_action(self, *, event: Any, action_value: dict[str, Any], loop: Any) -> Any:
+        if action_value.get("hermes_choice_picker_action") == COMMAND_SELECT_ACTION:
+            action = getattr(event, "action", None)
+            option = getattr(action, "option", None)
+            # A standalone select emits action.option, not a button's fixed
+            # index. Translate only that wire difference; the host still owns
+            # authorization, state claiming, bounds checks and application.
+            if (getattr(action, "tag", None) != "select_static"
+                    or type(action_value.get("picker_id")) is not int
+                    or not isinstance(option, str) or re.fullmatch(r"0|[1-9][0-9]{0,2}", option) is None):
+                return self._card_response()
+            action_value = {**action_value, "hermes_choice_picker_action": option}
+        return super()._handle_choice_picker_card_action(event=event, action_value=action_value, loop=loop)
 
     def _build_update_prompt_card(self, *, prompt: str, default: str, prompt_id: int) -> dict[str, Any]:
         card = super()._build_update_prompt_card(prompt=prompt, default=default, prompt_id=prompt_id)

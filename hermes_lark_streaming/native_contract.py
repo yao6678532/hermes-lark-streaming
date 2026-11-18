@@ -41,6 +41,7 @@ CALLS: dict[str, dict[str, Any]] = {
     },
     "_validate_card_action": {"event": None, "state": {}, "label": "approval", "ident": 0},
     "_handle_approval_card_action": {"event": None, "action_value": {}, "loop": None},
+    "_handle_choice_picker_card_action": {"event": None, "action_value": {}, "loop": None},
 }
 
 STATIC_CALLS: dict[str, dict[str, Any]] = {

@@ -22,6 +22,7 @@ def _buttons(value: Any) -> list[dict[str, Any]]:
 
 async def command_card_checks(adapter: Any) -> dict[str, bool]:
     from lark_oapi.core.json import JSON
+    from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTrigger
     from plugins.platforms.feishu.adapter import FeishuAdapter, _load_lark_oapi
 
     from hermes_lark_streaming.native_context import profile_scope
@@ -46,13 +47,17 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
         tasks.append(asyncio.create_task(coro))
         return True
 
-    def click(payload: dict[str, Any], *, user: str = "owner", target: str = chat) -> Any:
-        event = SimpleNamespace(
-            operator=SimpleNamespace(open_id=user),
-            context=SimpleNamespace(open_chat_id=target),
-            action=SimpleNamespace(value=payload),
-        )
-        return adapter._on_card_action_trigger(SimpleNamespace(event=event))
+    def click(
+        payload: dict[str, Any], *, user: str = "owner", target: str = chat,
+        option: Any = None, tag: str = "select_static",
+    ) -> Any:
+        # Use the real SDK model so action.option survives exactly as it does
+        # for long-connection callbacks, rather than injecting a button index.
+        data = P2CardActionTrigger({"event": {
+            "operator": {"open_id": user}, "context": {"open_chat_id": target},
+            "action": {"value": payload, "option": option, "tag": tag},
+        }})
+        return adapter._on_card_action_trigger(data)
 
     async def drain() -> None:
         if tasks:
@@ -79,40 +84,78 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
             assert sent.success
             pending = json.loads(network.await_args.kwargs["payload"])
             assert pending["schema"] == "2.0"
-            buttons = _buttons(pending)
-            assert len(buttons) == 11 and [b["value"]["hermes_choice_picker_action"] for b in buttons] == list(
-                map(str, range(11))
-            )
-            assert buttons[3]["type"] == "primary" and all(b["width"] == "fill" for b in buttons)
-            checks["native_choice_initial_schema_labels_order_and_current_style"] = True
-            payload = buttons[2]["value"]
+            assert [node["tag"] for node in pending["body"]["elements"]] == ["markdown", "select_static"]
+            select = pending["body"]["elements"][-1]
+            assert select["initial_option"] == "3" and select["width"] == "fill"
+            assert [o["value"] for o in select["options"]] == list(map(str, range(11)))
+            assert "Level 3" in select["options"][3]["text"]["content"]
+            assert "Original status" in pending["body"]["elements"][0]["content"]
+            checks["native_choice_dropdown_labels_order_current_value_and_no_extra_controls"] = True
+            payload = select["behaviors"][0]["value"]
             ident = payload["picker_id"]
             for kwargs in ({"user": "intruder"}, {"target": "another-chat"}):
-                assert getattr(click(payload, **kwargs), "card", None) is None
+                assert getattr(click(payload, option="2", **kwargs), "card", None) is None
                 assert ident in adapter._choice_picker_state
-            assert getattr(click({**payload, "hermes_choice_picker_action": "999"}), "card", None) is None
+            for invalid in (None, "", "999", "-1", "02", "2.0", "\uff12", 2, True, ["2"], "9" * 10000):
+                assert getattr(click(payload, option=invalid), "card", None) is None
+                assert ident in adapter._choice_picker_state
+            assert getattr(click(payload, option="2", tag="button"), "card", None) is None
+            for invalid_id in (None, "1", True, [], {}):
+                assert getattr(click({**payload, "picker_id": invalid_id}, option="2"), "card", None) is None
             assert not tasks and not apply.called
             checks["native_choice_operator_chat_and_invalid_index_checks_preserved"] = True
-            resolved = click(payload)
+            checks["dropdown_malformed_or_noncanonical_option_fails_without_claiming_state"] = True
+            original_payload = deepcopy(payload)
+            resolved = click(payload, option="2")
             wire = json.loads(JSON.marshal(resolved))
             assert wire["card"]["data"]["schema"] == "2.0"
             assert not _buttons(wire["card"]["data"]) and "Level 2" in json.dumps(wire)
-            assert getattr(click(payload), "card", None) is None
+            assert not any(n["tag"] == "select_static" for n in wire["card"]["data"]["body"]["elements"])
+            assert payload == original_payload
+            assert getattr(click(payload, option="2"), "card", None) is None
             await drain()
             apply.assert_awaited_once_with(chat, "value-2")
             checks["native_choice_resolved_sdk_schema_and_exactly_once_applier"] = True
+            # HTTP callbacks carry the same option separately from value.
+            await adapter.send_choice_picker(chat, "Fast", choices[:4], "ui-session", apply)
+            select = json.loads(network.await_args.kwargs["payload"])["body"]["elements"][-1]
+            payload = select["behaviors"][0]["value"]
+            webhook = {"event": {
+                "operator": {"open_id": "owner"}, "context": {"open_chat_id": chat},
+                "action": {"value": payload, "option": "0", "tag": "select_static"},
+            }}
+            assert adapter._on_webhook_card_action(webhook)["card"]["data"]["schema"] == "2.0"
+            assert adapter._on_webhook_card_action(webhook) == {}
+            await drain()
+            assert apply.await_args.args == (chat, "value-0")
+            checks["native_dropdown_webhook_zero_option_and_duplicate_settlement"] = True
+            # A later picker invalidates the old one, without a plugin state map.
+            await adapter.send_choice_picker(chat, "Reasoning", choices, "ui-session", apply)
+            stale = json.loads(network.await_args.kwargs["payload"])["body"]["elements"][-1]["behaviors"][0]["value"]
+            await adapter.send_choice_picker(chat, "Fast", choices[:4], "ui-session", apply)
+            assert getattr(click(stale, option="1"), "card", None) is None
+            assert not tasks
+            checks["superseded_dropdown_cannot_apply_to_new_picker"] = True
             # Rejected scheduling must retain the host's pending state and not leak a coroutine.
-            await adapter.send_choice_picker(chat, "Fast", choices[:2], "ui-session", apply)
-            retry_payload = _buttons(json.loads(network.await_args.kwargs["payload"]))[0]["value"]
+            pending_retry = json.loads(network.await_args.kwargs["payload"])
+            retry_payload = pending_retry["body"]["elements"][-1]["behaviors"][0]["value"]
 
             def reject(_loop: Any, coro: Any) -> bool:
                 coro.close()
                 return False
 
             with patch.object(adapter, "_submit_on_loop", side_effect=reject):
-                assert getattr(click(retry_payload), "card", None) is None
+                assert getattr(click(retry_payload, option="1"), "card", None) is None
             assert retry_payload["picker_id"] in adapter._choice_picker_state
             checks["native_choice_failed_scheduling_keeps_pending_state"] = True
+            # Existing button cards remain usable across the deployment.
+            await adapter.send_choice_picker(chat, "Two choices", choices[:2], "ui-session", apply)
+            controls = _buttons(json.loads(network.await_args.kwargs["payload"]))
+            assert len(controls) == 2
+            assert getattr(click(controls[1]["value"], tag="button"), "card", None) is not None
+            await drain()
+            assert apply.await_args.args == (chat, "value-1")
+            checks["small_choice_and_previous_native_button_callbacks_remain_compatible"] = True
             for answer in ("y", "n"):
                 assert (
                     await adapter.send_update_prompt(
@@ -168,6 +211,9 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
             assert not adapter_contract_errors(FeishuAdapter)
             with patch.object(FeishuAdapter, "_picker_card", new=None):
                 assert "FeishuAdapter._picker_card missing" in adapter_contract_errors(FeishuAdapter)
+            with patch.object(FeishuAdapter, "_handle_choice_picker_card_action", new=None):
+                missing = "FeishuAdapter._handle_choice_picker_card_action missing"
+                assert missing in adapter_contract_errors(FeishuAdapter)
             checks["command_card_builder_contract_detects_host_removal"] = True
             original_builder = FeishuAdapter._picker_card
 

@@ -103,3 +103,66 @@ def test_unknown_host_components_fall_back_without_losing_anything(component):
     before = deepcopy(original)
     assert restyle_command_card(original, status="pending") is original
     assert original == before
+
+
+def picker_card(count=11):
+    card = native_card(count)
+    for button in buttons(card):
+        button["value"]["future"] = {"shared": True}
+    return card
+
+
+@pytest.mark.parametrize("count", [4, 5, 11])
+def test_many_finite_choices_use_one_dropdown_without_other_inputs_or_buttons(count):
+    original = picker_card(count)
+    before = deepcopy(original)
+    card = restyle_command_card(original, status="pending", compact_choices=True)
+    assert original == before
+    assert not list(buttons(card))
+    body = card["body"]["elements"]
+    assert [node["tag"] for node in body] == ["markdown", "select_static"]
+    dropdown = body[-1]
+    assert dropdown["initial_option"] == "0" and dropdown["width"] == "fill"
+    expected = list(buttons(original))
+    assert [o["value"] for o in dropdown["options"]] == [b["value"]["hermes_choice_picker_action"] for b in expected]
+    assert [o["text"] for o in dropdown["options"]] == [b["text"] for b in expected]
+    assert dropdown["behaviors"] == [{"type": "callback", "value": {
+        "picker_id": 7, "future": {"shared": True}, "hermes_choice_picker_action": "hls_select",
+    }}]
+    assert body[0]["content"] == original["elements"][0]["content"]
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_small_finite_choices_remain_direct_buttons(count):
+    original = picker_card(count)
+    card = restyle_command_card(original, status="pending", compact_choices=True)
+    assert len(list(buttons(card))) == count
+    assert not any(node["tag"] == "select_static" for node in card["body"]["elements"])
+
+
+@pytest.mark.parametrize("change", ["confirm", "different_payload", "unknown_index", "multiple_current", "link"])
+def test_semantics_that_cannot_be_represented_in_dropdown_retain_buttons(change):
+    original = picker_card()
+    first = next(buttons(original))
+    if change == "confirm":
+        first["confirm"] = {"title": {"tag": "plain_text", "content": "Are you sure?"}}
+    elif change == "different_payload":
+        first["value"]["future"] = {"different": True}
+    elif change == "unknown_index":
+        first["value"]["hermes_choice_picker_action"] = "other"
+    elif change == "multiple_current":
+        list(buttons(original))[1]["type"] = "primary"
+    else:
+        first["url"] = "https://example.com"
+    card = restyle_command_card(original, status="pending", compact_choices=True)
+    assert len(list(buttons(card))) == 11
+    assert {k: v for k, v in next(buttons(card)).items() if k != "width"} == first
+
+
+def test_dropdown_without_current_choice_has_placeholder_and_no_initial_selection():
+    original = picker_card()
+    for button in buttons(original):
+        button["type"] = "default"
+    dropdown = restyle_command_card(original, status="pending", compact_choices=True)["body"]["elements"][-1]
+    assert dropdown["tag"] == "select_static" and "initial_option" not in dropdown
+    assert dropdown["placeholder"]["i18n_content"]["zh_cn"] == "选择一个选项"

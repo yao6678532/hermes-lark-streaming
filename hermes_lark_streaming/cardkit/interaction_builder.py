@@ -16,6 +16,7 @@ ApprovalCardStatus = Literal["pending", "approved", "denied", "expired"]
 _CLARIFY_DROPDOWN_LABEL_LIMIT = 40
 _logger = logging.getLogger(__name__)
 CommandCardStatus = Literal["pending", "selected", "confirmed", "cancelled"]
+COMMAND_SELECT_ACTION = "hls_select"
 
 
 def _button(
@@ -63,7 +64,54 @@ def _build_responsive_button_group(buttons: list[dict[str, Any]]) -> dict[str, A
     }
 
 
-def restyle_command_card(card: dict[str, Any], *, status: CommandCardStatus) -> dict[str, Any]:
+def _command_choice_dropdown(buttons: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Collapse known native finite choices without discarding button semantics."""
+    if not 4 <= len(buttons) <= 100:
+        return None
+    common: dict[str, Any] | None = None
+    options: list[dict[str, Any]] = []
+    current: list[str] = []
+    for index, button in enumerate(buttons):
+        # Confirmations, links or future per-button semantics must stay buttons.
+        if set(button) - {"tag", "text", "type", "value"}:
+            return None
+        value, text = button.get("value"), button.get("text")
+        if not isinstance(value, dict) or not isinstance(text, dict) or text.get("tag") != "plain_text":
+            return None
+        token = value.get("hermes_choice_picker_action")
+        if token != str(index) or type(value.get("picker_id")) is not int:
+            return None
+        shared = {key: val for key, val in value.items() if key != "hermes_choice_picker_action"}
+        if common is None:
+            common = shared
+        if shared != common or button.get("type") not in {"default", "primary"}:
+            return None
+        options.append({"text": deepcopy(text), "value": token})
+        if button.get("type") == "primary":
+            current.append(token)
+    if len(current) > 1:
+        return None
+    result: dict[str, Any] = {
+        "tag": "select_static",
+        "element_id": "hermes_command_select",
+        "width": "fill",
+        "placeholder": {
+            "tag": "plain_text", "content": "Select an option",
+            "i18n_content": _i18n("Select an option", "选择一个选项"),
+        },
+        "options": options,
+        "behaviors": [{"type": "callback", "value": {
+            **deepcopy(common or {}), "hermes_choice_picker_action": COMMAND_SELECT_ACTION,
+        }}],
+    }
+    if current:
+        result["initial_option"] = current[0]
+    return result
+
+
+def restyle_command_card(
+    card: dict[str, Any], *, status: CommandCardStatus, compact_choices: bool = False,
+) -> dict[str, Any]:
     """Restyle native picker/update cards, preserving their words and callback values.
 
     The host still constructs the choices and settles every click. Unknown future
@@ -87,10 +135,12 @@ def restyle_command_card(card: dict[str, Any], *, status: CommandCardStatus) -> 
             if any(not isinstance(button, dict) or button.get("tag") != "button" for button in buttons):
                 _logger.warning("Native command card actions changed; retaining host presentation")
                 return card
-            # Reuse the existing interaction layout without squeezing an entire
-            # reasoning-level list into a single mobile-width row.
-            for start in range(0, len(buttons), 2):
-                body.append(_build_responsive_button_group(buttons[start:start + 2]))
+            dropdown = _command_choice_dropdown(buttons) if compact_choices and status == "pending" else None
+            if dropdown is not None:
+                body.append(dropdown)
+            else:
+                for start in range(0, len(buttons), 2):
+                    body.append(_build_responsive_button_group(buttons[start:start + 2]))
         else:
             _logger.warning("Native command card component changed; retaining host presentation")
             return card
