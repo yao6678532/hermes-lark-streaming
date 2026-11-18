@@ -56,6 +56,7 @@ class NativeTurn:
     answer_segments: dict[int, Any] = field(default_factory=dict)
     reasoning_segments: dict[int, Any] = field(default_factory=dict)
     expected_answers: dict[int, str] = field(default_factory=dict)
+    expected_reasoning: dict[int, str] = field(default_factory=dict)
     stream_iterations: dict[str, int] = field(default_factory=dict)
     segment_order: dict[int, tuple[int, int]] = field(default_factory=dict)
     native_tool_prefixes: set[str] = field(default_factory=set)
@@ -73,6 +74,7 @@ class NativeBridge:
         self.stopping = False
         self.finished = DeliveryHistory()
         self.on_completed: Callable[[NativeTurn], None] | None = None
+        self.answer_projector: Callable[[NativeTurn, int, str], str] | None = None
         self.turns: dict[str, NativeTurn] = {}
         self.messages: dict[str, NativeTurn] = {}
         self.lock = asyncio.Lock()
@@ -187,8 +189,12 @@ class NativeBridge:
                         for key, expected in turn.expected_answers.items()
                         if expected.strip() and key not in turn.stream_iterations.values()
                     ]
-                    iteration = min(available, default=turn.iteration)
+                    # A fresh final send belongs to the latest API. Unsent
+                    # older preambles must not claim it when interim output
+                    # (or the host's live answer stream) was disabled.
+                    iteration = turn.iteration if finalize else min(available, default=turn.iteration)
                     turn.stream_iterations[stream_id] = iteration
+                turn.snapshots[stream_id] = text
                 self.replace_answer(turn, iteration, text)
                 return True
             previous = turn.snapshots.get(stream_id, "")
@@ -252,6 +258,7 @@ class NativeBridge:
         turn.expected_answers.clear()
         turn.answer_segments.clear()
         turn.reasoning_segments.clear()
+        turn.expected_reasoning.clear()
         turn.snapshots.clear()
         turn.segment_order.clear()
         turn.native_tool_prefixes.clear()
@@ -274,6 +281,8 @@ class NativeBridge:
         return bool(ok)
 
     def replace_answer(self, turn: NativeTurn, iteration: int, text: str) -> None:
+        if self.answer_projector is not None:
+            text = self.answer_projector(turn, iteration, text)
         text = strip_reasoning_tags(text)
         segment = turn.answer_segments.get(iteration)
         session = self.controller._sessions.get(turn.message_id)
@@ -366,6 +375,20 @@ class NativeBridge:
                 # Raw model content is an ordering hint, never presentation text.
                 # Only host transport snapshots may replace the visible answer.
                 turn.expected_answers[iteration] = str(payload.get("_answer") or "")
+                turn.expected_reasoning[iteration] = reasoning
+                # A delayed observer may establish provenance after the final
+                # transport frame. Repair only the snapshot still in this
+                # iteration's answer slot, never a later replacement or round.
+                answer = turn.answer_segments.get(iteration)
+                for stream_id, snapshot in reversed(turn.snapshots.items()):
+                    if turn.stream_iterations.get(stream_id) == iteration:
+                        if (answer is not None and answer.text == snapshot and self.answer_projector is not None
+                                and self.answer_projector(turn, iteration, snapshot) != snapshot):
+                            current = turn.answer
+                            self.replace_answer(turn, iteration, snapshot)
+                            if current != snapshot:
+                                turn.answer = current
+                        break
             turn.closed_iterations.add(iteration)
             return
         if kind in {"human_request", "human_resolved"}:

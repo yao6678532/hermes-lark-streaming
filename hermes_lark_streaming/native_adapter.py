@@ -69,6 +69,7 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
         self.stopping = False
         self.history = DeliveryHistory()
         self.bridge = NativeBridge(self.cards)
+        self.bridge.answer_projector = self._card_answer_text
         self.bridge.finished = self.history
         self.bridge.on_completed = self._forget_turn
         self.cards._native_owned = lambda session: (
@@ -211,6 +212,41 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
 
         cursor = StreamingConfig.from_dict(self.cards._cfg._reload().get("streaming", {})).cursor
         return content.removesuffix(cursor) if cursor and not finalize else content
+
+    def _card_answer_text(self, turn: NativeTurn, iteration: int, text: str) -> str:
+        reasoning = turn.expected_reasoning.get(iteration, "")
+        expected = turn.expected_answers.get(iteration, "")
+        session = self.cards._sessions.get(turn.message_id)
+        segment = turn.reasoning_segments.get(iteration)
+        if (not reasoning or not expected or text.startswith(expected) or not self.cards._cfg.show_reasoning
+                or session is None
+                or session.segment_state is None or segment not in session.segment_state.segments):
+            return text
+        # Reuse the host's read-only projection, including locale, quote style,
+        # fence escaping and 15-line elision. Never strip a header by regex.
+        try:
+            from gateway.config import Platform  # type: ignore[import-not-found]
+            from gateway.run_turn_persistence import GatewayTurnPersistenceMixin  # type: ignore[import-not-found]
+            from gateway.session import SessionSource  # type: ignore[import-not-found]
+
+            marker = "\u2063__HLS_REASONING_BODY__\u2063"
+            renderer = GatewayTurnPersistenceMixin()
+            renderer._show_reasoning = True
+            rendered = renderer._hmwa_prepend_reasoning(
+                {"last_reasoning": reasoning}, marker,
+                SessionSource(platform=Platform.FEISHU, chat_id=turn.chat_id), False,
+            )
+            if not rendered.endswith(marker):
+                return text
+            prefix = rendered[:-len(marker)]
+        except Exception as error:
+            _logger.warning("Native reasoning projection unavailable; keeping body (error_type=%s)",
+                            type(error).__name__)
+            return text
+        if prefix and text.startswith(prefix) and len(text) > len(prefix):
+            _logger.debug("Removed duplicate native reasoning projection: iteration=%d", iteration)
+            return text[len(prefix):]
+        return text
 
     def prefers_fresh_final_streaming(self, _content: str) -> bool:
         return False

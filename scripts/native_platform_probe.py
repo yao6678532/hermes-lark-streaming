@@ -194,6 +194,19 @@ async def exercise(factory: Any, provider: Any) -> dict[str, bool]:
                 metadata={"notify": True},
             )
             assert delivered.success
+        # The gateway's final-delivery projection is separate from the model
+        # and stream consumer. v0.23.2 sends this combined reasoning + answer
+        # when show_reasoning suppresses answer deltas. Exercise that real seam.
+        from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
+
+        renderer = GatewayTurnPersistenceMixin()
+        renderer._show_reasoning = True
+        projected = renderer._hmwa_prepend_reasoning(result, result["final_response"], source, False)
+        assert projected != result["final_response"] and "Second reasoning." in projected
+        delivered = await adapter.send(
+            source.chat_id, projected, reply_to=event.message_id, metadata={"notify": True},
+        )
+        assert delivered.success
         from agent.display import get_tool_emoji
         from agent.i18n import t
         from gateway.platforms.base import SendResult
@@ -214,6 +227,7 @@ async def exercise(factory: Any, provider: Any) -> dict[str, bool]:
         assert "Final native answer." in card, card
         assert "First preamble." not in card, "Replace-only interim preview leaked into the final answer"
         assert "First reasoning." in card and "Second reasoning." in card, card
+        assert card.count("Second reasoning.") == 1, "Host final reasoning projection duplicated the panel"
         assert "memory" in card, card
         assert client.cardkit_create.await_count == 1, client.cardkit_create.await_count
         client.send_text_to_chat.assert_not_awaited()
@@ -225,6 +239,7 @@ async def exercise(factory: Any, provider: Any) -> dict[str, bool]:
             "api_boundaries_do_not_seal_or_duplicate_card": True,
             "interim_preview_keeps_existing_replace_only_design": True,
             "known_tool_chrome_is_suppressed_without_dropping_native_notices": True,
+            "real_gateway_final_reasoning_projection_is_not_repeated_in_answer": True,
         }
         checks.update(await boundary_checks(adapter, client))
         checks.update(await clarify_and_static_checks(adapter, client))
@@ -237,6 +252,9 @@ async def exercise(factory: Any, provider: Any) -> dict[str, bool]:
         from native_choice_results_probe import choice_result_checks
 
         checks.update(await choice_result_checks(adapter))
+        from native_reasoning_projection_probe import reasoning_projection_checks
+
+        checks.update(await reasoning_projection_checks(adapter))
         checks.update(await stability_checks(adapter, client))
         return checks
     finally:
