@@ -16,13 +16,13 @@ from plugins.platforms.feishu import adapter as builtin  # type: ignore[import-n
 
 from .card_mutations import MUTATION_SCOPE, SHUTDOWN_WRITES
 from .cardkit.builder import build_background_card, build_cron_card
-from .cardkit.interaction_builder import build_approval_card
+from .cardkit.interaction_builder import CommandCardStatus, build_approval_card, restyle_command_card
 from .config import Config
 from .controller import get_controller
 from .feishu import DeliveryUncertain, FeishuClient, FeishuClientConfig
 from .interactions.clarify import ClarifyAdapterProxy
 from .native_bridge import NativeBridge, NativeTurn
-from .native_context import native_home
+from .native_context import native_home, profile_scope
 from .native_history import DeliveryHistory
 from .native_hooks import ACTIVE
 from .native_reviews import NativeReviews
@@ -462,6 +462,25 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
         self.card_tasks.add(task)
         task.add_done_callback(self.card_tasks.discard)
         task.add_done_callback(self.cards._on_bg_task_done)
+
+    def _command_card_style(self, card: dict[str, Any], status: CommandCardStatus) -> dict[str, Any]:
+        # SDK callback threads need the owning profile, just like async sends.
+        with profile_scope(self._profile_home):
+            return restyle_command_card(card, status=status) if self.cards.enabled else card
+
+    def _picker_card(
+        self, header: str, template: str, body: str, *, actions: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        card = super()._picker_card(header, template, body, actions=actions)
+        return self._command_card_style(card, "pending" if actions else "selected")
+
+    def _build_update_prompt_card(self, *, prompt: str, default: str, prompt_id: int) -> dict[str, Any]:
+        card = super()._build_update_prompt_card(prompt=prompt, default=default, prompt_id=prompt_id)
+        return self._command_card_style(card, "pending")
+
+    def _build_resolved_update_prompt_card(self, *, answer: str, user_name: str) -> dict[str, Any]:
+        card = super()._build_resolved_update_prompt_card(answer=answer, user_name=user_name)
+        return self._command_card_style(card, "confirmed" if answer == "y" else "cancelled")
 
     async def _send_exec_approval_prompt(self, prompt: Any) -> SendResult:
         token = _approval_prompt.set(prompt)

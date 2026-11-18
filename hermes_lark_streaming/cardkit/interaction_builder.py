@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from copy import deepcopy
 from typing import Any, Literal
@@ -13,6 +14,8 @@ ClarifyCardStatus = Literal["pending", "input", "answered", "awaiting_text", "ex
 ApprovalCardStatus = Literal["pending", "approved", "denied", "expired"]
 
 _CLARIFY_DROPDOWN_LABEL_LIMIT = 40
+_logger = logging.getLogger(__name__)
+CommandCardStatus = Literal["pending", "selected", "confirmed", "cancelled"]
 
 
 def _button(
@@ -58,6 +61,58 @@ def _build_responsive_button_group(buttons: list[dict[str, Any]]) -> dict[str, A
         "horizontal_align": "center",
         "columns": columns,
     }
+
+
+def restyle_command_card(card: dict[str, Any], *, status: CommandCardStatus) -> dict[str, Any]:
+    """Restyle native picker/update cards, preserving their words and callback values.
+
+    The host still constructs the choices and settles every click. Unknown future
+    component shapes retain the host's entire card instead of dropping content.
+    """
+    nodes = card.get("elements")
+    if not isinstance(nodes, list) or not isinstance(card.get("header"), dict):
+        _logger.warning("Native command card layout changed; retaining host presentation")
+        return card
+    body: list[dict[str, Any]] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            _logger.warning("Native command card component changed; retaining host presentation")
+            return card
+        if node.get("tag") == "markdown":
+            rendered = deepcopy(node)
+            rendered.setdefault("text_size", "normal_v2")
+            body.append(rendered)
+        elif node.get("tag") == "action" and isinstance(node.get("actions"), list):
+            buttons = node["actions"]
+            if any(not isinstance(button, dict) or button.get("tag") != "button" for button in buttons):
+                _logger.warning("Native command card actions changed; retaining host presentation")
+                return card
+            # Reuse the existing interaction layout without squeezing an entire
+            # reasoning-level list into a single mobile-width row.
+            for start in range(0, len(buttons), 2):
+                body.append(_build_responsive_button_group(buttons[start:start + 2]))
+        else:
+            _logger.warning("Native command card component changed; retaining host presentation")
+            return card
+    label, zh_label, color = {
+        "pending": ("Pending", "待选择" if card["header"].get("template") == "blue" else "待确认",
+                    "blue" if card["header"].get("template") == "blue" else "orange"),
+        "selected": ("Selected", "已选择", "green"),
+        "confirmed": ("Confirmed", "已确认", "green"),
+        "cancelled": ("Cancelled", "已取消", "red"),
+    }[status]
+    result = deepcopy(card)
+    result.pop("elements")
+    result["schema"] = "2.0"
+    result["config"] = {**result.get("config", {}), "update_multi": True}
+    result["config"].setdefault("locales", _LOCALES)
+    result["header"].setdefault("text_tag_list", []).append({
+        "tag": "text_tag",
+        "text": {"tag": "plain_text", "content": label, "i18n_content": _i18n(label, zh_label)},
+        "color": color,
+    })
+    result["body"] = {"elements": body}
+    return result
 
 
 def _clarify_question(question: str, *, pending: bool) -> dict[str, Any]:

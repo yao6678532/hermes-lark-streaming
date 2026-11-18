@@ -231,6 +231,9 @@ async def exercise(factory: Any, provider: Any) -> dict[str, bool]:
         checks.update(await approval_checks(adapter))
         checks.update(await profile_isolation_checks(adapter, client))
         checks.update(await review_delivery_checks(adapter, client, provider, agent, key))
+        from native_command_cards_probe import command_card_checks
+
+        checks.update(await command_card_checks(adapter))
         checks.update(await stability_checks(adapter, client))
         return checks
     finally:

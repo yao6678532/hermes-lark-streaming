@@ -43,6 +43,12 @@ CALLS: dict[str, dict[str, Any]] = {
     "_handle_approval_card_action": {"event": None, "action_value": {}, "loop": None},
 }
 
+STATIC_CALLS: dict[str, dict[str, Any]] = {
+    "_picker_card": {"header": "", "template": "blue", "body": "", "actions": []},
+    "_build_update_prompt_card": {"prompt": "", "default": "", "prompt_id": 0},
+    "_build_resolved_update_prompt_card": {"answer": "y", "user_name": ""},
+}
+
 
 def adapter_contract_errors(base: Any) -> list[str]:
     errors: list[str] = []
@@ -53,6 +59,17 @@ def adapter_contract_errors(base: Any) -> list[str]:
             continue
         try:
             inspect.signature(method).bind(None, **arguments)
+        except (TypeError, ValueError) as error:
+            errors.append(f"FeishuAdapter.{name}: {error}")
+    for name, arguments in STATIC_CALLS.items():
+        method = getattr(base, name, None)
+        if not callable(method):
+            errors.append(f"FeishuAdapter.{name} missing")
+            continue
+        try:
+            descriptor = inspect.getattr_static(base, name)
+            receiver = () if isinstance(descriptor, (staticmethod, classmethod)) else (None,)
+            inspect.signature(method).bind(*receiver, **arguments)
         except (TypeError, ValueError) as error:
             errors.append(f"FeishuAdapter.{name}: {error}")
     for name in ("_card_response", "_card_toast"):
