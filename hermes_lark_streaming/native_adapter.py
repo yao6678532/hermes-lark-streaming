@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -35,6 +36,7 @@ from .patch import on_feishu_interaction_action, on_feishu_normalize
 
 _logger = logging.getLogger(__name__)
 SHUTDOWN_BUDGET_SEC = 5.0
+CHOICE_RESULT_TIMEOUT_SEC = 8.0
 _approval_prompt: ContextVar[Any] = ContextVar("hls_approval_prompt", default=None)
 _processing_turn: ContextVar[tuple[Any, NativeTurn] | None] = ContextVar("hls_processing_turn", default=None)
 
@@ -484,6 +486,8 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
         return self._command_card_style(card, "pending" if actions else "selected", compact_choices=True)
 
     def _handle_choice_picker_card_action(self, *, event: Any, action_value: dict[str, Any], loop: Any) -> Any:
+        if self.stopping:
+            return self._card_response()
         if action_value.get("hermes_choice_picker_action") == COMMAND_SELECT_ACTION:
             action = getattr(event, "action", None)
             option = getattr(action, "option", None)
@@ -495,7 +499,64 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
                     or not isinstance(option, str) or re.fullmatch(r"0|[1-9][0-9]{0,2}", option) is None):
                 return self._card_response()
             action_value = {**action_value, "hermes_choice_picker_action": option}
-        return super()._handle_choice_picker_card_action(event=event, action_value=action_value, loop=loop)
+        ident = action_value.get("picker_id")
+        state = self._choice_picker_state.get(ident) if type(ident) is int else None
+        with profile_scope(self._profile_home):
+            inline_result = self.cards.enabled and bool(state and state.get("message_id"))
+        response = super()._handle_choice_picker_card_action(event=event, action_value=action_value, loop=loop)
+        if inline_result and getattr(response, "card", None) is not None:
+            # Do not race an old snapshot in the synchronous ACK against the
+            # authoritative async result PATCH. A slow ACK must not restore it.
+            return self._card_response()
+        return response
+
+    @native_home
+    async def _apply_choice_picker_selection(self, state: dict[str, Any], value: str) -> None:
+        if not self.cards.enabled or not state.get("message_id"):
+            await super()._apply_choice_picker_selection(state, value)
+            return
+        if self.stopping:
+            return
+        epoch = self._mutation_epoch
+        failed = False
+        try:
+            result = await state["on_choice_selected"](state["chat_id"], value)
+        except Exception as error:
+            _logger.warning("Native choice application failed", exc_info=True)
+            result = builtin.t("platform.feishu.picker.apply_error", error=str(error))
+            failed = True
+        # The title/body snapshot can describe an old scope, strength or mode.
+        # Use only the real applier's response, including next-message timing.
+        label = next((str(c.get("label") or value) for c in state["choices"]
+                      if str(c.get("value") or "") == value), value)
+        text = str(result) if result else f"✓ **{label}**"
+        if self.stopping or epoch != self._mutation_epoch:
+            return
+        card = super()._picker_card(state["header"], "red" if failed else "blue", text)
+        card = restyle_command_card(card, status="failed" if failed else "processed")
+        client = self._client
+
+        def patch_if_current(request: Any) -> Any:
+            if self.stopping or epoch != self._mutation_epoch or self._client is not client or client is None:
+                return None
+            return client.im.v1.message.patch(request)
+
+        try:
+            body = builtin._sdk_build(builtin.PatchMessageRequestBody, content=json.dumps(card, ensure_ascii=False))
+            request = builtin._sdk_build(
+                builtin.PatchMessageRequest, message_id=state["message_id"], request_body=body,
+            )
+            async with asyncio.timeout(CHOICE_RESULT_TIMEOUT_SEC):
+                response = await self._run_blocking(patch_if_current, request)
+            if self._response_succeeded(response):
+                return
+            _logger.warning("Choice result card update rejected; using confirmation fallback")
+        except Exception:
+            _logger.warning("Choice result card update failed; using confirmation fallback", exc_info=True)
+        # Never re-apply the choice to retry presentation. A failed card update
+        # retains one native confirmation instead of swallowing the result.
+        if not self.stopping and epoch == self._mutation_epoch:
+            await self.send(state["chat_id"], text, metadata=state.get("metadata"))
 
     def _build_update_prompt_card(self, *, prompt: str, default: str, prompt_id: int) -> dict[str, Any]:
         card = super()._build_update_prompt_card(prompt=prompt, default=default, prompt_id=prompt_id)

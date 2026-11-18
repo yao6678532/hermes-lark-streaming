@@ -74,9 +74,11 @@ def background_review_probe() -> dict[str, Any]:
     runner._session_state(key).persistent.run_generation = 1
     ctx = TurnContext(
         source=SessionSource(platform=Platform.FEISHU, chat_id="offline-audit-chat", user_id="offline-owner"),
-        session_key=key, _status_adapter=Adapter(), _status_chat_id="offline-audit-chat",
+        session_key=key,
         _run_still_current=runner._run_still_current_fn(key, 1),
     )
+    ctx._status_adapter = Adapter()
+    ctx._status_chat_id = "offline-audit-chat"
     turn = TurnRunner(runner, ctx)
 
     def schedule(coro: Any, _label: str) -> Future[Any]:

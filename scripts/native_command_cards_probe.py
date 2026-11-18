@@ -7,7 +7,7 @@ import json
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 
 def _buttons(value: Any) -> list[dict[str, Any]]:
@@ -42,6 +42,7 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
         )
     )
     checks: dict[str, bool] = {}
+    patch_card = Mock(return_value=SimpleNamespace(success=lambda: True))
 
     def submit(_loop: Any, coro: Any) -> bool:
         tasks.append(asyncio.create_task(coro))
@@ -65,11 +66,14 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
             tasks.clear()
 
     try:
-        adapter._client = object()
+        messages = SimpleNamespace(patch=patch_card)
+        adapter._client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=messages)))
         with (
             patch.object(adapter, "_loop", asyncio.get_running_loop()),
             patch.object(adapter, "_feishu_send_with_retry", new=network),
             patch.object(adapter, "_submit_on_loop", side_effect=submit),
+            patch.object(adapter, "_run_blocking", new=AsyncMock(side_effect=lambda fn, *args: fn(*args))),
+            patch.object(adapter, "send", new=AsyncMock()) as extra_send,
             patch.object(
                 adapter, "_is_interactive_operator_authorized", side_effect=lambda user, **_kw: user == "owner"
             ),
@@ -108,12 +112,14 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
             original_payload = deepcopy(payload)
             resolved = click(payload, option="2")
             wire = json.loads(JSON.marshal(resolved))
-            assert wire["card"]["data"]["schema"] == "2.0"
-            assert not _buttons(wire["card"]["data"]) and "Level 2" in json.dumps(wire)
-            assert not any(n["tag"] == "select_static" for n in wire["card"]["data"]["body"]["elements"])
+            assert "card" not in wire
             assert payload == original_payload
             assert getattr(click(payload, option="2"), "card", None) is None
             await drain()
+            card = json.loads(patch_card.call_args.args[0].request_body.content)
+            assert card["schema"] == "2.0" and not _buttons(card) and "Level 2" in json.dumps(card)
+            assert not any(n["tag"] == "select_static" for n in card["body"]["elements"])
+            extra_send.assert_not_awaited()
             apply.assert_awaited_once_with(chat, "value-2")
             checks["native_choice_resolved_sdk_schema_and_exactly_once_applier"] = True
             # HTTP callbacks carry the same option separately from value.
@@ -124,7 +130,7 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
                 "operator": {"open_id": "owner"}, "context": {"open_chat_id": chat},
                 "action": {"value": payload, "option": "0", "tag": "select_static"},
             }}
-            assert adapter._on_webhook_card_action(webhook)["card"]["data"]["schema"] == "2.0"
+            assert adapter._on_webhook_card_action(webhook) == {}
             assert adapter._on_webhook_card_action(webhook) == {}
             await drain()
             assert apply.await_args.args == (chat, "value-0")
@@ -152,7 +158,7 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
             await adapter.send_choice_picker(chat, "Two choices", choices[:2], "ui-session", apply)
             controls = _buttons(json.loads(network.await_args.kwargs["payload"]))
             assert len(controls) == 2
-            assert getattr(click(controls[1]["value"], tag="button"), "card", None) is not None
+            assert getattr(click(controls[1]["value"], tag="button"), "card", None) is None
             await drain()
             assert apply.await_args.args == (chat, "value-1")
             checks["small_choice_and_previous_native_button_callbacks_remain_compatible"] = True
@@ -214,6 +220,8 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
             with patch.object(FeishuAdapter, "_handle_choice_picker_card_action", new=None):
                 missing = "FeishuAdapter._handle_choice_picker_card_action missing"
                 assert missing in adapter_contract_errors(FeishuAdapter)
+            with patch.object(FeishuAdapter, "_apply_choice_picker_selection", new=None):
+                assert "FeishuAdapter._apply_choice_picker_selection missing" in adapter_contract_errors(FeishuAdapter)
             checks["command_card_builder_contract_detects_host_removal"] = True
             original_builder = FeishuAdapter._picker_card
 

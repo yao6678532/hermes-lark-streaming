@@ -71,6 +71,8 @@ def test_choice_layout_preserves_every_native_button_value_label_and_selection(c
         ("selected", "green", "已选择"),
         ("confirmed", "green", "已确认"),
         ("cancelled", "red", "已取消"),
+        ("processed", "blue", "处理结果"),
+        ("failed", "red", "处理失败"),
     ],
 )
 def test_resolved_cards_keep_native_words_without_resurrecting_buttons(status, template, label):

@@ -3,7 +3,8 @@
 ## Project
 
 Native Hermes Feishu platform plugin, tested against Hermes v0.23.1 commit
-`3b421578588243f920886e6fe79a6faa87ea026e`. Preserve the existing streaming
+`3b421578588243f920886e6fe79a6faa87ea026e` and v0.23.2 commit
+`ae2a81ccc00e9b7c06301523e5bb09608397149c`. Preserve the existing streaming
 controller, card design, configuration, and platform identity `feishu`.
 
 ## Commands

@@ -1190,9 +1190,14 @@ async def test_open_clarify_card_suppresses_native_text_and_keeps_official_text_
     )
     pending = clarify_gateway.get_pending_for_session("feishu:chat-1:owner")
     assert pending is not None and pending.awaiting_text is True
-    assert clarify_gateway.attempt_text_response_for_session(
-        "feishu:chat-1:owner", "Please cover timeout recovery."
-    ) == clarify_gateway.TEXT_RESOLVED
+    attempt_by_id = getattr(clarify_gateway, "attempt_text_response", None)
+    if callable(attempt_by_id):
+        outcome = attempt_by_id(pending.clarify_id, "Please cover timeout recovery.")
+    else:
+        outcome = clarify_gateway.attempt_text_response_for_session(
+            "feishu:chat-1:owner", "Please cover timeout recovery."
+        )
+    assert outcome == clarify_gateway.TEXT_RESOLVED
     assert pending.response == "Please cover timeout recovery."
 
 

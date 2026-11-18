@@ -15,7 +15,7 @@ ApprovalCardStatus = Literal["pending", "approved", "denied", "expired"]
 
 _CLARIFY_DROPDOWN_LABEL_LIMIT = 40
 _logger = logging.getLogger(__name__)
-CommandCardStatus = Literal["pending", "selected", "confirmed", "cancelled"]
+CommandCardStatus = Literal["pending", "selected", "confirmed", "cancelled", "processed", "failed"]
 COMMAND_SELECT_ACTION = "hls_select"
 
 
@@ -150,6 +150,8 @@ def restyle_command_card(
         "selected": ("Selected", "已选择", "green"),
         "confirmed": ("Confirmed", "已确认", "green"),
         "cancelled": ("Cancelled", "已取消", "red"),
+        "processed": ("Result", "处理结果", "blue"),
+        "failed": ("Failed", "处理失败", "red"),
     }[status]
     result = deepcopy(card)
     result.pop("elements")
