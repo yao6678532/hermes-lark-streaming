@@ -255,3 +255,49 @@ async def test_orphan_gc_seals_before_detaching_latest_snapshot(tmp_path):
 
     ref = ctrl._agent_status_manager.registry.get(conversation_key("chat"))
     assert ref.finalized and "orphan body" in json.dumps(ref.card_snapshot)
+
+
+@pytest.mark.asyncio
+async def test_viewer_admission_keeps_identity_separate_from_optional_reply_anchor(tmp_path):
+    bridge = bridge_for(tmp_path)
+    payload = {"_inbound_id": "app-task", "turn_id": "run", "session_id": "conversation",
+               "_viewer_input": {"message_id": "app-task", "chat_id": "chat", "anchor_id": None,
+                                 "owner_ids": ["owner"]}}
+    bridge.controller._client.send_card_id_to_chat.return_value = "app-card-message"
+    await bridge.observe("start", "session", payload)
+    turn = bridge.messages["app-task"]
+    assert turn.viewer and turn.anchor_id is None and turn.turn_id == "run"
+    assert not bridge.controller._sessions[turn.message_id].reply_to_inbound
+    bridge.controller._client.send_card_id_to_chat.assert_awaited_once()
+    bridge.controller._client.reply_card_by_id.assert_not_awaited()
+    await bridge.complete(turn)
+
+
+@pytest.mark.asyncio
+async def test_viewer_cannot_displace_a_different_active_admission(tmp_path):
+    bridge = bridge_for(tmp_path)
+    original = bridge.admit(event(), "session")
+    payload = {"_inbound_id": "app-task", "_viewer_input": {
+        "message_id": "app-task", "chat_id": "chat", "anchor_id": None, "owner_ids": []}}
+    await bridge.observe("start", "session", payload)
+    assert bridge.turns["session"] is original
+    assert "app-task" not in bridge.messages
+    await bridge.complete(original)
+
+
+@pytest.mark.asyncio
+async def test_retired_transport_cannot_admit_viewer_state(tmp_path):
+    from hermes_lark_streaming.card_mutations import MUTATION_SCOPE
+
+    bridge = bridge_for(tmp_path)
+    registry = bridge.controller._card_mutations
+    bridge._mutation_registry = registry
+    bridge._mutation_epoch = registry.epoch
+    token = MUTATION_SCOPE.set((id(registry), registry.epoch - 1))
+    try:
+        await bridge.observe("start", "session", {"_inbound_id": "app", "_viewer_input": {
+            "message_id": "app", "chat_id": "chat", "anchor_id": None, "owner_ids": []}})
+        assert not bridge.turns and not bridge.messages
+        bridge.controller._client.cardkit_create.assert_not_awaited()
+    finally:
+        MUTATION_SCOPE.reset(token)

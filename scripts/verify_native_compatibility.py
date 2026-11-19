@@ -33,6 +33,8 @@ RESULT_PREFIX = "HLS_NATIVE_AUDIT="
 def host_hashes(source: Path) -> dict[str, str]:
     names = (
         "gateway/run_turn_runner.py", "gateway/run_turn_progress.py",
+        "gateway/platforms/base.py", "gateway/session_ingress.py", "gateway/session_identity.py",
+        "gateway/session_events.py",
         "gateway/run_agent_cache.py", "agent/background_review.py", "agent/plugin_stream_hooks.py",
         "agent/inline_tool_executors.py", "agent/turn_context.py", "gateway/session_context.py",
         "hermes_cli/plugins.py", "hermes_cli/plugins_dispatch.py",

@@ -29,6 +29,7 @@ from ..feishu import (
     CARDKIT_ELEMENT_NOT_FOUND,
     CARDKIT_RATE_LIMITED,
     CARDKIT_STREAMING_CLOSED,
+    DeliveryUncertain,
     FeishuAPIError,
 )
 from .diagnostics import compact_ids, extract_missing_element_id, segment_state_for_log, summarize_actions
@@ -801,6 +802,13 @@ class StreamingController:
             self._schedule_flush(session)
         return True
 
+    async def _send_card_reference(self, session: CardSession, card_id: str) -> str:
+        assert self._client is not None
+        anchor = session.anchor_id or (session.message_id if session.reply_to_inbound else None)
+        if anchor:
+            return await self._client.reply_card_by_id(anchor, card_id)
+        return await self._client.send_card_id_to_chat(session.chat_id, card_id)
+
     async def _do_create_card(self, session: CardSession) -> None:
         """创建只有 loading 的流式占位卡片."""
         if session.state != SessionState.IDLE:
@@ -813,7 +821,6 @@ class StreamingController:
             await self._ensure_init()
             assert self._client is not None
 
-            reply_to_message_id = session.anchor_id or session.message_id
             progress_snapshot = (
                 session.progress.snapshot()
                 if self._cfg.progress_mode == "card"
@@ -830,19 +837,15 @@ class StreamingController:
             )
             card_id = await self._client.cardkit_create(card)
             try:
-                card_msg_id = await self._client.reply_card_by_id(
-                    reply_to_message_id,
-                    card_id,
-                )
+                card_msg_id = await self._send_card_reference(session, card_id)
             except FeishuAPIError as error:
                 if error.code != CARDKIT_CONTENT_FAILED:
                     raise
                 card_id = await self._client.cardkit_create(card)
                 try:
-                    card_msg_id = await self._client.reply_card_by_id(
-                        reply_to_message_id,
-                        card_id,
-                    )
+                    card_msg_id = await self._send_card_reference(session, card_id)
+                except DeliveryUncertain:
+                    raise
                 except FeishuAPIError:
                     card_msg_id = await self._client.send_card_to_chat(
                         chat_id=session.chat_id,
@@ -884,6 +887,10 @@ class StreamingController:
                 session.message_id[:12],
                 (session.card_id or "")[:12],
             )
+        except DeliveryUncertain:
+            session.delivery_uncertain = True
+            session.mark_failed()
+            _logger.warning("Card reference acknowledgement unavailable; not resending")
         except FeishuAPIError:
             _logger.info("CardKit create failed, yielding to gateway", exc_info=True)
             if hasattr(self, "_mark_text_fallback_needed"):
@@ -1715,9 +1722,7 @@ class StreamingController:
                 agent_status=session.agent_status,
             )
             new_card_id = await self._client.cardkit_create(card)
-            new_msg_id = await self._client.reply_card_by_id(
-                session.anchor_id or session.message_id, new_card_id,
-            )
+            new_msg_id = await self._send_card_reference(session, new_card_id)
         except Exception:
             _logger.warning(
                 "CardKit create streaming card failed for msg=%s",
@@ -1834,7 +1839,7 @@ class StreamingController:
                 agent_status=session.agent_status,
             )
             new_card_id = await self._client.cardkit_create(card)
-            new_msg_id = await self._client.reply_card_by_id(session.anchor_id or session.message_id, new_card_id)
+            new_msg_id = await self._send_card_reference(session, new_card_id)
         except Exception:
             _logger.warning(
                 "CardKit split fallback: create next card failed, continue on current card",

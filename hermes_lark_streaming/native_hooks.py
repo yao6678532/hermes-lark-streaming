@@ -12,6 +12,34 @@ ACTIVE: weakref.WeakSet[Any] = weakref.WeakSet()
 _logger = logging.getLogger(__name__)
 
 
+def viewer_input() -> dict[str, Any] | None:
+    """Read the executing, authorized app admission; never infer it from a chat id."""
+    from agent.delegation_context import is_delegated_child_context  # type: ignore[import-not-found]
+    from gateway.session_context import _SESSION_TURN_EVENT, get_session_env  # type: ignore[import-not-found]
+    from gateway.session_identity import identity_of  # type: ignore[import-not-found]
+    from gateway.session_ingress import viewer_turn  # type: ignore[import-not-found]
+
+    live, event = viewer_turn.get(), _SESSION_TURN_EVENT.get()
+    if live is None or event is None or is_delegated_child_context():
+        return None
+    source = event.source
+    if str(getattr(source.platform, "value", source.platform)) not in {"feishu", "lark"}:
+        return None
+    key = str(get_session_env("HERMES_SESSION_KEY") or "")
+    with live.event_stream.lock:
+        stamp = live.event_stream.execution
+        inbound = str(event.message_id or "")
+        if (not inbound or stamp.get("admission_id") != inbound or not stamp.get("execution_generation")
+                or not stamp.get("authority_epoch") or (live.route != key and not live.detached)
+                or str(live.source.chat_id) != str(source.chat_id)):
+            return None
+        identity = identity_of(source)
+        return {"message_id": inbound, "chat_id": str(source.chat_id), "detached": live.detached,
+                "owner_home": identity.authorization_home.resolve() if identity is not None else None,
+                "anchor_id": str(source.thread_id) if source.thread_id else None,
+                "owner_ids": [str(v) for v in (source.user_id, source.user_id_alt) if v]}
+
+
 def dispatch(event_kind: str, **payload: Any) -> None:
     from gateway.session_context import get_session_env  # type: ignore[import-not-found]
     from hermes_constants import get_hermes_home  # type: ignore[import-not-found]
@@ -25,7 +53,8 @@ def dispatch(event_kind: str, **payload: Any) -> None:
     home = get_hermes_home().resolve()
     from .native_adapter import _processing_turn
 
-    binding = _processing_turn.get()
+    viewer = viewer_input()
+    binding = None if viewer is not None else _processing_turn.get()
     owner = binding[0] if binding is not None and binding[0] in ACTIVE else None
     if get_current_write_origin() == "background_review":
         if event_kind == "tool_end":
@@ -41,29 +70,46 @@ def dispatch(event_kind: str, **payload: Any) -> None:
                 if adapter.cards._profile_home == receipt_home and adapter.card_loop is not None and chat:
                     adapter.card_loop.call_soon_threadsafe(adapter.schedule_reviews, chat)
         return
+    from gateway.session_ingress import viewer_turn  # type: ignore[import-not-found]
+
+    if viewer_turn.get() is not None and viewer is None:
+        return  # stale claim, detached conversation or inherited child context
     if binding is not None and owner is None:
         # A retired adapter's foreground thread cannot bind a replacement turn.
         # Background receipt capture above deliberately remains independent.
         return
-    payload = {**payload, "_inbound_id": get_session_env("HERMES_SESSION_MESSAGE_ID") or ""}
+    if viewer is not None and viewer["detached"]:
+        event_kind = "viewer_detached"
+        payload = {key: payload[key] for key in ("session_id", "turn_id", "platform") if key in payload}
+    inbound = viewer["message_id"] if viewer else get_session_env("HERMES_SESSION_MESSAGE_ID") or ""
+    payload = {**payload, "_inbound_id": inbound}
+    if viewer is not None:
+        payload["_viewer_input"] = viewer
+    target_home = (viewer.get("owner_home") or home) if viewer else home
     for adapter in list(ACTIVE):
         if (
             not key
             or adapter.stopping
             or (owner is not None and adapter is not owner)
-            or (owner is None and adapter.cards._profile_home != home)
+            or (owner is None and adapter.cards._profile_home != target_home)
         ):
             continue
         loop = adapter.card_loop
         if loop is None or loop.is_closed():
             continue
         owned_payload = payload
+        target_key = key
+        if event_kind == "viewer_detached":
+            turn = adapter.bridge.messages.get(inbound)
+            if turn is None or not turn.viewer:
+                continue
+            target_key = turn.session_key
         if event_kind == "stop":
             turn = adapter.bridge.turns.get(key)
             if turn is None:
                 continue
             owned_payload = {**payload, "_inbound_id": turn.message_id}
-        adapter.bridge.enqueue(event_kind, key, owned_payload)
+        adapter.bridge.enqueue(event_kind, target_key, owned_payload)
 
         def schedule(target: Any = adapter) -> None:
             if target.stopping:

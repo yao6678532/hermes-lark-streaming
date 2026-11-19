@@ -55,6 +55,7 @@ class CardSession:
         "clarify_pending_split",
         "create_task",
         "created_at",
+        "delivery_uncertain",
         "element_count",
         "first_visible_pending_source",
         "first_visible_rendered_generation",
@@ -68,6 +69,7 @@ class CardSession:
         "merged_reasoning",
         "message_id",
         "progress",
+        "reply_to_inbound",
         "segment_state",
         "sequence",
         "session_key",
@@ -86,6 +88,8 @@ class CardSession:
     ) -> None:
         self.message_id = message_id
         self.anchor_id: str | None = None
+        self.reply_to_inbound = True
+        self.delivery_uncertain = False
         self.chat_id = chat_id
         self.session_key: str | None = None
         self.create_task: asyncio.Future[Any] | ConcurrentFuture | None = None

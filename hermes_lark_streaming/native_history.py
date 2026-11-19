@@ -15,6 +15,8 @@ class DeliveryIdentity:
     chat_id: str
     kind: str
     at: float
+    outbound_id: str | None = None
+    delivered: bool | None = None
 
 
 class DeliveryHistory:
@@ -29,10 +31,11 @@ class DeliveryHistory:
                 break
             self.records.popitem(last=False)
 
-    def add(self, ident: str | None, chat_id: str, kind: str) -> None:
+    def add(self, ident: str | None, chat_id: str, kind: str, *,
+            outbound_id: str | None = None, delivered: bool | None = None) -> None:
         if ident:
             self.records.pop(ident, None)
-            self.records[ident] = DeliveryIdentity(chat_id, kind, time.monotonic())
+            self.records[ident] = DeliveryIdentity(chat_id, kind, time.monotonic(), outbound_id, delivered)
             self.prune()
 
     def get(self, ident: str) -> DeliveryIdentity | None:

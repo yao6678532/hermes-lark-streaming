@@ -10,7 +10,7 @@ import asyncio
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -35,6 +35,7 @@ class NativeTurn:
     session_id: str = ""
     model: str = ""
     api_mode: str = ""
+    viewer: bool = False
     terminal: bool = False
     failed: bool = False
     interrupted: bool = False
@@ -79,6 +80,7 @@ class NativeBridge:
         self.stopping = False
         self.finished = DeliveryHistory()
         self.on_completed: Callable[[NativeTurn], None] | None = None
+        self.on_viewer_terminal: Callable[[NativeTurn], Awaitable[bool]] | None = None
         self.answer_projector: Callable[[NativeTurn, int, str], str] | None = None
         self.turns: dict[str, NativeTurn] = {}
         self.messages: dict[str, NativeTurn] = {}
@@ -169,10 +171,14 @@ class NativeBridge:
             session_key=turn.session_key,
         )
         session = self.controller._sessions.get(turn.message_id)
+        if session is not None:
+            session.reply_to_inbound = not turn.viewer
         if session is None or not await self.controller._wait_for_card_creation(session):
+            turn.delivery_uncertain = bool(session is not None and session.delivery_uncertain)
             turn.fallback = True
             return False
         if session.state.is_terminal or not session.has_card:
+            turn.delivery_uncertain = session.delivery_uncertain
             turn.fallback = True
             return False
         turn.card_message_id = str(session.card_msg_id or "")
@@ -252,7 +258,7 @@ class NativeBridge:
         client = self.controller._client
         if isinstance(client, FeishuClient) and isinstance(client.mutations, CardMutations):
             doc = client.mutations.documents.get(turn.card_entity_id)
-            turn.delivery_uncertain = bool(
+            turn.delivery_uncertain = turn.delivery_uncertain or bool(
                 doc and (doc.unconfirmed or doc.write_uncertain or any(m is None for m in doc.messages))
             )
         if turn.delivery_uncertain:
@@ -355,7 +361,25 @@ class NativeBridge:
 
     async def observe(self, kind: str, session_key: str, payload: dict[str, Any]) -> None:
         turn = self.route(session_key, payload)
+        viewer = payload.get("_viewer_input")
+        if (turn is None and kind == "start" and isinstance(viewer, dict)
+                and not self.stopping and self.owns_transport()):
+            inbound = str(viewer["message_id"])
+            previous = self.turns.get(session_key)
+            if self.finished.get(inbound) is not None or (previous is not None and not previous.terminal):
+                return
+            if previous is not None:
+                await self.complete(previous)
+            turn = NativeTurn(message_id=inbound, session_key=session_key, chat_id=viewer["chat_id"],
+                              anchor_id=viewer["anchor_id"], owner_ids=frozenset(viewer["owner_ids"]), viewer=True)
+            self.turns[session_key] = self.messages[inbound] = turn
+            turn = self.route(session_key, payload)
         if turn is None:
+            return
+        if kind == "viewer_detached" and turn.viewer:
+            turn.interrupted = turn.terminal = True
+            if self.on_viewer_terminal is not None:
+                await self.on_viewer_terminal(turn)
             return
         turn.model = str(payload.get("model") or turn.model)
         turn.api_mode = str(payload.get("api_mode") or turn.api_mode)
@@ -383,6 +407,9 @@ class NativeBridge:
             turn.terminal = True
             turn.failed = bool(payload.get("failed"))
             turn.interrupted = bool(payload.get("interrupted"))
+            if (turn.viewer and self.on_viewer_terminal is not None
+                    and (turn.failed or turn.interrupted or (turn.answer and turn.answer == turn.final_answer))):
+                await self.on_viewer_terminal(turn)
             return
         if kind == "usage":
             request_id = str(payload.get("api_request_id") or "")

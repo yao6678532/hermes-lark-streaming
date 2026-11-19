@@ -258,6 +258,9 @@ async def exercise(factory: Any, provider: Any) -> dict[str, bool]:
         from native_cross_api_reasoning_probe import cross_api_reasoning_checks
 
         checks.update(await cross_api_reasoning_checks(adapter, provider))
+        from native_viewer_cards_probe import viewer_card_checks
+
+        checks.update(await viewer_card_checks(adapter, provider))
         checks.update(await stability_checks(adapter, client))
         return checks
     finally:

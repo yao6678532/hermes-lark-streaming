@@ -72,6 +72,7 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
         self.bridge.answer_projector = self._card_answer_text
         self.bridge.finished = self.history
         self.bridge.on_completed = self._forget_turn
+        self.bridge.on_viewer_terminal = self._complete_turn
         self.cards._native_owned = lambda session: (
             (turn := self.bridge.messages.get(session.message_id)) is not None and not turn.completed
         )
@@ -194,10 +195,52 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
                 metadata={"notify": True},
             )
             turn.native_fallback_sent = bool(result.success)
+            if turn.viewer and result.success:
+                turn.card_message_id = result.message_id or turn.card_message_id
             delivered = turn.native_fallback_sent
         if delivered or turn.interrupted:
             turn.answer = ""
+        if turn.viewer:
+            self.history.add(turn.message_id, turn.chat_id, "viewer", outbound_id=turn.card_message_id,
+                             delivered=bool(delivered))
         return bool(delivered)
+
+    @native_home
+    async def send_final_ledgered(
+        self, event: Any, session_key: str, text_content: str, metadata: dict[str, Any], *,
+        reply_to: str | None, is_ephemeral_response: bool = False,
+    ) -> Any:
+        # App continuations settle outside the adapter's inbound lifecycle AND
+        # outside the execution's ContextVars. Bind the exact admission for the
+        # inherited ledger/send/retry path; never look up the latest chat card.
+        live = self._final_delivery_adapter(event.source)
+        if live is not self:
+            return await live.send_final_ledgered(event, session_key, text_content, metadata,
+                                                 reply_to=reply_to, is_ephemeral_response=is_ephemeral_response)
+        await self.bridge.drain()
+        inbound = str(event.message_id or "")
+        turn = self.bridge.messages.get(inbound)
+        record = self.history.get(inbound)
+        if (turn is None and record is not None and record.kind == "viewer"
+                and record.chat_id == str(event.source.chat_id)):
+            turn = NativeTurn(inbound, session_key, record.chat_id, None, frozenset(), viewer=True,
+                              completed=True, terminal=True, fallback=not record.delivered,
+                              card_message_id=record.outbound_id or "")
+        if (turn is None and record is None and inbound and self.cards.enabled and not is_ephemeral_response
+                and not getattr(event, "internal", False) and self.bridge.route(session_key) is None):
+            # A final-only command/recovered turn may produce no agent hooks.
+            turn = self.bridge.admit(event, session_key)
+            turn.viewer = True
+            turn.anchor_id = getattr(event.source, "thread_id", None) or None
+        if turn is not None and (turn.session_key != session_key or turn.chat_id != str(event.source.chat_id)):
+            turn = None
+        token = _processing_turn.set((self, turn)) if turn is not None else None
+        try:
+            return await super().send_final_ledgered(event, session_key, text_content, metadata,
+                                                     reply_to=reply_to, is_ephemeral_response=is_ephemeral_response)
+        finally:
+            if token is not None:
+                _processing_turn.reset(token)
 
     def _turn(self, chat_id: str) -> NativeTurn | None:
         bound = _processing_turn.get()
@@ -205,7 +248,18 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
             return bound[1]
         key = str(get_session_env("HERMES_SESSION_KEY") or "")
         turn = self.bridge.route(key)
-        return turn if turn is not None and turn.chat_id == chat_id else None
+        if turn is not None and turn.chat_id == chat_id:
+            return turn
+        from .native_hooks import viewer_input
+
+        viewer = viewer_input()
+        if viewer is not None and not viewer["detached"] and viewer["chat_id"] == chat_id:
+            record = self.history.get(viewer["message_id"])
+            if record is not None and record.kind == "viewer" and record.chat_id == chat_id:
+                return NativeTurn(viewer["message_id"], key, chat_id, None, frozenset(), viewer=True,
+                                  completed=True, terminal=True, fallback=not record.delivered,
+                                  card_message_id=record.outbound_id or "")
+        return None
 
     def _without_cursor(self, content: str, finalize: bool) -> str:
         from gateway.config import StreamingConfig  # type: ignore[import-not-found]
@@ -282,6 +336,10 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
         md = metadata or {}
         await self.bridge.drain()
         turn = self._turn(chat_id)
+        if turn is not None and turn.viewer:
+            reply_to = turn.anchor_id
+            if turn.delivery_uncertain:
+                return SendResult(success=False, error="Card delivery acknowledgement timeout")
         from agent.i18n import t  # type: ignore[import-not-found]
 
         if self.cards.enabled and md.get("job_id"):
@@ -359,7 +417,9 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
                         return SendResult(success=True)
                     return await self._native_send(chat_id, content, reply_to=reply_to, metadata=metadata)
         if turn is not None and turn.completed and (md.get("expect_edits") or md.get("notify")):
-            return SendResult(success=True, message_id=turn.card_message_id)
+            delivered = not turn.fallback or turn.native_fallback_sent
+            return SendResult(success=delivered if turn.viewer else True, message_id=turn.card_message_id,
+                              error=None if delivered else "Card final delivery was not confirmed")
         if self.cards.enabled and turn is not None and not turn.fallback and not turn.completed:
             if md.get("_interim_send") and not md.get("non_conversational"):
                 if await self.bridge.ensure_card(turn):
@@ -388,14 +448,26 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
                 ):
                     self._card_messages[turn.card_message_id] = turn
                     self._card_streams[turn.card_message_id] = stream_id
+                    if turn.viewer and final:
+                        turn.terminal = True
+                        delivered = await self._complete_turn(turn)
+                        return SendResult(success=delivered, message_id=turn.card_message_id,
+                                          error=None if delivered else "Card final delivery was not confirmed")
                     return SendResult(success=True, message_id=turn.card_message_id)
                 turn.fallback = True
+                if turn.viewer and turn.delivery_uncertain:
+                    await self._complete_turn(turn)
+                    return SendResult(success=False, error="Card delivery acknowledgement timeout")
             elif turn.turn_id and any(content.startswith(prefix) for prefix in turn.native_tool_prefixes):
                 # Gateway tool chrome is represented by the official tool hooks.
                 return SendResult(success=True, message_id=None)
         result = await self._native_send(chat_id, content, reply_to=reply_to, metadata=metadata)
         if turn is not None and turn.fallback and md.get("notify"):
             turn.native_fallback_sent = bool(result.success)
+            if turn.viewer:
+                await self.bridge.complete(turn)
+                self.history.add(turn.message_id, turn.chat_id, "viewer", outbound_id=result.message_id,
+                                 delivered=bool(result.success))
         return result
 
     @native_home
@@ -441,7 +513,18 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
             stream_id=self._card_streams[message_id],
             finalize=finalize,
         ):
+            if turn.viewer and finalize and turn.terminal:
+                delivered = await self._complete_turn(turn)
+                return SendResult(success=delivered, message_id=message_id,
+                                  error=None if delivered else "Card final delivery was not confirmed")
             return SendResult(success=True, message_id=message_id)
+        if turn.viewer and turn.completed:
+            # An end observer can complete the card while frame() drains its
+            # queue. A late stream finalize must ACK that delivery, not cause
+            # the host consumer to resend it as native text.
+            delivered = not turn.fallback or turn.native_fallback_sent
+            return SendResult(success=delivered, message_id=message_id,
+                              error=None if delivered else "Card final delivery was not confirmed")
         return SendResult(success=False, error="CardKit delivery failed")
 
     @native_home
