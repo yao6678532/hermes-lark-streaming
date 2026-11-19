@@ -57,6 +57,11 @@ class NativeTurn:
     reasoning_segments: dict[int, Any] = field(default_factory=dict)
     expected_answers: dict[int, str] = field(default_factory=dict)
     expected_reasoning: dict[int, str] = field(default_factory=dict)
+    final_reasoning: str | None = None
+    final_answer: str | None = None
+    final_reasoning_segment: Any = None
+    transport_answers: dict[int, str] = field(default_factory=dict)
+    answer_iteration: int = 0
     stream_iterations: dict[str, int] = field(default_factory=dict)
     segment_order: dict[int, tuple[int, int]] = field(default_factory=dict)
     native_tool_prefixes: set[str] = field(default_factory=set)
@@ -194,7 +199,6 @@ class NativeBridge:
                     # (or the host's live answer stream) was disabled.
                     iteration = turn.iteration if finalize else min(available, default=turn.iteration)
                     turn.stream_iterations[stream_id] = iteration
-                turn.snapshots[stream_id] = text
                 self.replace_answer(turn, iteration, text)
                 return True
             previous = turn.snapshots.get(stream_id, "")
@@ -259,6 +263,8 @@ class NativeBridge:
         turn.answer_segments.clear()
         turn.reasoning_segments.clear()
         turn.expected_reasoning.clear()
+        turn.final_reasoning = turn.final_answer = turn.final_reasoning_segment = None
+        turn.transport_answers.clear()
         turn.snapshots.clear()
         turn.segment_order.clear()
         turn.native_tool_prefixes.clear()
@@ -280,7 +286,10 @@ class NativeBridge:
             self.on_completed(turn)
         return bool(ok)
 
-    def replace_answer(self, turn: NativeTurn, iteration: int, text: str) -> None:
+    def replace_answer(self, turn: NativeTurn, iteration: int, text: str, *, reconcile: bool = False) -> None:
+        if not reconcile:
+            turn.transport_answers[iteration] = text
+            turn.answer_iteration = iteration
         if self.answer_projector is not None:
             text = self.answer_projector(turn, iteration, text)
         text = strip_reasoning_tags(text)
@@ -304,7 +313,45 @@ class NativeBridge:
             session.segment_state.segments[start:],
             key=lambda item: turn.segment_order.get(id(item), (turn.iteration, 2)),
         )
-        turn.answer = text
+        if not reconcile or turn.answer_iteration == iteration:
+            turn.answer = text
+
+    def _repair_answer_snapshots(self, turn: NativeTurn) -> None:
+        if self.answer_projector is None:
+            return
+        for iteration, snapshot in list(turn.transport_answers.items()):
+            answer = turn.answer_segments.get(iteration)
+            projected = strip_reasoning_tags(self.answer_projector(turn, iteration, snapshot))
+            if answer is not None and projected != answer.text:
+                self.replace_answer(turn, iteration, snapshot, reconcile=True)
+
+    def _record_final_reasoning(self, turn: NativeTurn) -> None:
+        text = turn.final_reasoning
+        session = self.controller._sessions.get(turn.message_id)
+        if not text or not text.strip() or not self.controller._cfg.show_reasoning or session is None:
+            return
+        if session.segment_state is None:
+            return
+        state = session.segment_state
+        if any(s.type == SegmentType.REASONING and text in s.text for s in state.segments):
+            return
+        segment = turn.reasoning_segments.get(turn.iteration)
+        if segment is not None and not turn.expected_reasoning.get(turn.iteration):
+            # A complete turn result supersedes a partial delta for that API.
+            segment.text, segment.dirty = text, True
+        else:
+            if state.segments and state.segments[-1].type == SegmentType.REASONING:
+                state._new_reasoning("")
+            self.controller.on_reasoning(message_id=turn.message_id, text=text, api_mode=turn.api_mode)
+            segment = state.segments[-1]
+        turn.final_reasoning_segment = segment
+        turn.segment_order[id(segment)] = (turn.iteration, 0)
+        if self.controller._cfg.reasoning_mode == "merged":
+            merged = text if self.controller._is_activity_reasoning_api_mode(turn.api_mode) else "\n\n".join(
+                s.text for s in state.segments if s.type == SegmentType.REASONING
+            )
+            session.merged_reasoning.replace_activity(merged)
+        self.controller._schedule_flush(session)
 
     async def observe(self, kind: str, session_key: str, payload: dict[str, Any]) -> None:
         turn = self.route(session_key, payload)
@@ -321,8 +368,16 @@ class NativeBridge:
             await self.complete(turn)
             return
         if kind == "start":
-            turn.iteration = int(payload.get("api_call_count") or turn.iteration)
+            turn.iteration = max(turn.iteration, int(payload.get("api_call_count") or turn.iteration))
             await self.ensure_card(turn)
+            return
+        if kind == "final":
+            turn.final_answer = str(payload.get("_answer") or "")
+            turn.final_reasoning = str(payload.get("_reasoning") or "")
+            turn.iteration = max(turn.iteration, 1)
+            if await self.ensure_card(turn):
+                self._record_final_reasoning(turn)
+                self._repair_answer_snapshots(turn)
             return
         if kind == "end":
             turn.terminal = True
@@ -349,13 +404,25 @@ class NativeBridge:
             turn.context = {"used_tokens": usage.get("prompt_tokens"), "max_tokens": payload.get("context_length")}
             self.controller.on_turn_usage(message_id=turn.message_id, usage=turn.usage, api_calls=len(turn.requests))
             iteration = int(payload.get("api_call_count") or turn.iteration)
+            turn.iteration = max(turn.iteration, iteration)
             if await self.ensure_card(turn):
                 reasoning = str(payload.get("_reasoning") or "")
                 session = self.controller._sessions.get(turn.message_id)
                 segment = turn.reasoning_segments.get(iteration)
                 if reasoning and session is not None and session.segment_state and self.controller._cfg.show_reasoning:
+                    provisional = turn.final_reasoning_segment
+                    if (segment is None and provisional is not None and provisional.text == reasoning
+                            and provisional in session.segment_state.segments):
+                        owners = [index for index, item in turn.reasoning_segments.items() if item is provisional]
+                        for owner_index in owners:
+                            turn.reasoning_segments.pop(owner_index)
+                        segment = turn.reasoning_segments[iteration] = provisional
+                        turn.segment_order[id(segment)] = (iteration, 0)
+                        turn.final_reasoning_segment = None
                     if segment is not None and segment in session.segment_state.segments:
                         segment.text, segment.dirty = reasoning, True
+                        if turn.final_reasoning_segment is segment:
+                            turn.final_reasoning_segment = None
                     else:
                         self.controller.on_reasoning(
                             message_id=turn.message_id,
@@ -376,19 +443,7 @@ class NativeBridge:
                 # Only host transport snapshots may replace the visible answer.
                 turn.expected_answers[iteration] = str(payload.get("_answer") or "")
                 turn.expected_reasoning[iteration] = reasoning
-                # A delayed observer may establish provenance after the final
-                # transport frame. Repair only the snapshot still in this
-                # iteration's answer slot, never a later replacement or round.
-                answer = turn.answer_segments.get(iteration)
-                for stream_id, snapshot in reversed(turn.snapshots.items()):
-                    if turn.stream_iterations.get(stream_id) == iteration:
-                        if (answer is not None and answer.text == snapshot and self.answer_projector is not None
-                                and self.answer_projector(turn, iteration, snapshot) != snapshot):
-                            current = turn.answer
-                            self.replace_answer(turn, iteration, snapshot)
-                            if current != snapshot:
-                                turn.answer = current
-                        break
+                self._repair_answer_snapshots(turn)
             turn.closed_iterations.add(iteration)
             return
         if kind in {"human_request", "human_resolved"}:
@@ -404,7 +459,7 @@ class NativeBridge:
             return
         if turn.terminal or turn.fallback:
             return
-        if kind == "reasoning" and payload.get("kind") != "reasoning":
+        if kind == "reasoning" and (payload.get("kind") != "reasoning" or turn.final_answer is not None):
             return
         iteration = int(payload.get("iteration") or turn.iteration)
         if kind == "reasoning" and iteration in turn.closed_iterations:

@@ -13,6 +13,7 @@ NATIVE_HOOKS = {
     "pre_tool_call": "observe_tool_start",
     "post_tool_call": "observe_tool_end",
     "post_api_request": "observe_usage",
+    "post_llm_call": "observe_final",
     "on_session_end": "observe_end",
     "on_human_input_request": "observe_human_request",
     "on_human_input_resolved": "observe_human_resolved",

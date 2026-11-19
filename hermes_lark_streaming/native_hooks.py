@@ -118,6 +118,19 @@ def observe_usage(**payload: Any) -> None:
     dispatch("usage", **payload)
 
 
+def observe_final(**payload: Any) -> None:
+    from agent.turn_finalizer import _last_turn_reasoning  # type: ignore[import-not-found]
+
+    answer = payload.get("assistant_response")
+    if not isinstance(answer, str):
+        return
+    reasoning = _last_turn_reasoning(payload.get("conversation_history") or [])
+    # Keep only canonical current-turn output and identity. Do not queue the
+    # user's input or the full transcript carried by the official hook.
+    dispatch("final", **{key: payload[key] for key in ("session_id", "turn_id", "platform", "model") if key in payload},
+             _answer=answer, _reasoning=reasoning if isinstance(reasoning, str) else "")
+
+
 def tool_prefixes(name: str, args: dict[str, Any]) -> list[str]:
     from agent.display import get_tool_emoji, get_tool_verb  # type: ignore[import-not-found]
     from agent.i18n import t  # type: ignore[import-not-found]

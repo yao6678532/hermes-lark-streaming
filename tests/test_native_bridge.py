@@ -114,6 +114,38 @@ def test_message_identity_is_separate_from_quoted_anchor_and_old_turn_cannot_reb
 
 
 @pytest.mark.asyncio
+async def test_final_result_metadata_does_not_publish_untransported_body_and_is_released(tmp_path):
+    bridge = bridge_for(tmp_path)
+    turn = bridge.admit(event(), "session")
+    await bridge.observe("final", "session", {"_answer": "PRIVATE untransported body", "_reasoning": "Full reasoning"})
+    assert turn.answer == "" and not turn.answer_segments
+    session = bridge.controller._sessions[turn.message_id]
+    assert [s.text for s in session.active_segments() if s.type == SegmentType.REASONING] == ["Full reasoning"]
+    assert await bridge.complete(turn)
+    card = bridge.controller._client.cardkit_update.await_args.args[1]
+    assert "PRIVATE untransported body" not in json.dumps(card)
+    assert turn.final_answer is None and turn.final_reasoning is None and turn.final_reasoning_segment is None
+    assert not turn.transport_answers
+
+
+@pytest.mark.asyncio
+async def test_canonical_final_repairs_partial_reasoning_without_late_delta_or_usage_duplication(tmp_path):
+    bridge = bridge_for(tmp_path)
+    turn = bridge.admit(event(), "session")
+    await bridge.observe("start", "session", {"api_call_count": 1})
+    await bridge.observe("reasoning", "session", {"iteration": 1, "kind": "reasoning", "delta": "partial"})
+    await bridge.observe("final", "session", {"_answer": "Body", "_reasoning": "Complete reasoning"})
+    await bridge.observe("reasoning", "session", {"iteration": 1, "kind": "reasoning", "delta": " late"})
+    await bridge.observe("usage", "session", {
+        "api_call_count": 1, "api_request_id": "api", "_reasoning": "Complete reasoning", "_answer": "Body",
+    })
+    session = bridge.controller._sessions[turn.message_id]
+    assert [s.text for s in session.active_segments() if s.type == SegmentType.REASONING] == ["Complete reasoning"]
+    assert turn.final_reasoning_segment is None
+    assert await bridge.complete(turn)
+
+
+@pytest.mark.asyncio
 async def test_approval_pause_does_not_trigger_clarify_split(tmp_path):
     bridge = bridge_for(tmp_path)
     turn = bridge.admit(event(), "session")

@@ -214,13 +214,23 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
         return content.removesuffix(cursor) if cursor and not finalize else content
 
     def _card_answer_text(self, turn: NativeTurn, iteration: int, text: str) -> str:
-        reasoning = turn.expected_reasoning.get(iteration, "")
-        expected = turn.expected_answers.get(iteration, "")
+        if turn.final_answer is not None and iteration == turn.answer_iteration:
+            reasoning = turn.final_reasoning or ""
+            expected = turn.final_answer
+        else:
+            # The host walks back to the latest non-empty reasoning of THIS
+            # turn; a tool-only step can own it while the final API has none.
+            owner = max((key for key, value in turn.expected_reasoning.items()
+                         if key <= iteration and value), default=0)
+            reasoning = turn.expected_reasoning.get(owner, "")
+            expected = turn.expected_answers.get(iteration, "")
         session = self.cards._sessions.get(turn.message_id)
-        segment = turn.reasoning_segments.get(iteration)
-        if (not reasoning or not expected or text.startswith(expected) or not self.cards._cfg.show_reasoning
+        if (not reasoning or not reasoning.strip() or not expected or text.startswith(expected)
+                or not self.cards._cfg.show_reasoning
                 or session is None
-                or session.segment_state is None or segment not in session.segment_state.segments):
+                or session.segment_state is None or not any(
+                    s.type.value == "reasoning" and reasoning in s.text for s in session.segment_state.segments
+                )):
             return text
         # Reuse the host's read-only projection, including locale, quote style,
         # fence escaping and 15-line elision. Never strip a header by regex.

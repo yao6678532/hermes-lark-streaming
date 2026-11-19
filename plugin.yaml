@@ -11,6 +11,7 @@ provides_hooks:
   - pre_tool_call
   - post_tool_call
   - post_api_request
+  - post_llm_call
   - on_session_end
   - on_human_input_request
   - on_human_input_resolved

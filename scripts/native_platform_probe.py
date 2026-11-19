@@ -255,6 +255,9 @@ async def exercise(factory: Any, provider: Any) -> dict[str, bool]:
         from native_reasoning_projection_probe import reasoning_projection_checks
 
         checks.update(await reasoning_projection_checks(adapter))
+        from native_cross_api_reasoning_probe import cross_api_reasoning_checks
+
+        checks.update(await cross_api_reasoning_checks(adapter, provider))
         checks.update(await stability_checks(adapter, client))
         return checks
     finally:
