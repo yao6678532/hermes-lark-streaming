@@ -649,7 +649,13 @@ async def approval_checks(adapter: Any) -> dict[str, bool]:
 
     from gateway.session_context import clear_session_vars, set_session_vars
     from tools import approval
-    from tools.approval_gateway_wait import _ApprovalEntry
+
+    try:
+        from approval.gateway_wait import _ApprovalEntry
+    except ModuleNotFoundError as error:
+        if error.name not in {"approval", "approval.gateway_wait"}:
+            raise
+        from tools.approval_gateway_wait import _ApprovalEntry
 
     config_path = adapter.cards._profile_home / "config.yaml"
     original = config_path.read_text()
