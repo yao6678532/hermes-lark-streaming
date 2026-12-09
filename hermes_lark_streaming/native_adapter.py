@@ -9,11 +9,10 @@ import re
 import time
 import uuid
 from contextvars import ContextVar
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from gateway.platforms.base import SendResult  # type: ignore[import-not-found]
 from gateway.session_context import get_session_env  # type: ignore[import-not-found]
-from plugins.platforms.feishu import adapter as builtin  # type: ignore[import-not-found]
 
 from .card_mutations import MUTATION_SCOPE, SHUTDOWN_WRITES
 from .cardkit.builder import build_background_card, build_cron_card
@@ -41,8 +40,23 @@ _approval_prompt: ContextVar[Any] = ContextVar("hls_approval_prompt", default=No
 _processing_turn: ContextVar[tuple[Any, NativeTurn] | None] = ContextVar("hls_processing_turn", default=None)
 
 
-class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
+if TYPE_CHECKING:
+    from plugins.platforms.feishu.adapter import FeishuAdapter as _FeishuBase  # type: ignore[import-not-found]
+else:
+    _FeishuBase = object
+
+
+def make_streaming_adapter(builtin: Any) -> type[Any]:
+    class FeishuStreamingAdapter(_StreamingAdapter, builtin.FeishuAdapter):
+        _feishu = builtin
+
+    return FeishuStreamingAdapter
+
+
+class _StreamingAdapter(_FeishuBase):  # type: ignore[misc, valid-type]
     """Official edit transport avoids native frames mixing prose and tool overlays."""
+
+    _feishu: Any
 
     SUPPORTS_MESSAGE_EDITING = True
     SUPPORTS_NATIVE_STREAMING = False
@@ -298,7 +312,7 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
             renderer._show_reasoning = True
             rendered = renderer._hmwa_prepend_reasoning(
                 {"last_reasoning": reasoning}, marker,
-                SessionSource(platform=Platform.FEISHU, chat_id=turn.chat_id), False,
+                SessionSource(platform=Platform("feishu"), chat_id=turn.chat_id), False,
             )
             if not rendered.endswith(marker):
                 return text
@@ -652,7 +666,7 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
             result = await state["on_choice_selected"](state["chat_id"], value)
         except Exception as error:
             _logger.warning("Native choice application failed", exc_info=True)
-            result = builtin.t("platform.feishu.picker.apply_error", error=str(error))
+            result = self._feishu.t("platform.feishu.picker.apply_error", error=str(error))
             failed = True
         # The title/body snapshot can describe an old scope, strength or mode.
         # Use only the real applier's response, including next-message timing.
@@ -671,9 +685,11 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
             return client.im.v1.message.patch(request)
 
         try:
-            body = builtin._sdk_build(builtin.PatchMessageRequestBody, content=json.dumps(card, ensure_ascii=False))
-            request = builtin._sdk_build(
-                builtin.PatchMessageRequest, message_id=state["message_id"], request_body=body,
+            body = self._feishu._sdk_build(
+                self._feishu.PatchMessageRequestBody, content=json.dumps(card, ensure_ascii=False),
+            )
+            request = self._feishu._sdk_build(
+                self._feishu.PatchMessageRequest, message_id=state["message_id"], request_body=body,
             )
             async with asyncio.timeout(CHOICE_RESULT_TIMEOUT_SEC):
                 response = await self._run_blocking(patch_if_current, request)
@@ -738,7 +754,11 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
         state = self._approval_state.get(approval_id)
         if not state:
             return self._card_response()
-        checked = self._validate_card_action(event=event, state=state, label="approval", ident=approval_id)
+        validate = getattr(self._feishu, "validate_card_action", None)
+        if validate is None:
+            checked = self._validate_card_action(event=event, state=state, label="approval", ident=approval_id)
+        else:
+            checked = validate(self, event=event, state=state, label="approval", ident=approval_id)
         if checked is None:
             return self._card_response()
         open_id, chat_id, _name, user_id, _union_id = checked
@@ -754,7 +774,7 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
             return self._card_toast(refusal_text(refusal))
         from .interactions.approval import handle_approval_action
 
-        choice = builtin._APPROVAL_CHOICE_MAP.get(action_value.get("hermes_action"), "deny")
+        choice = self._feishu._APPROVAL_CHOICE_MAP.get(action_value.get("hermes_action"), "deny")
         result = handle_approval_action(
             registry=self.cards.approval_registry,
             adapter=self,
@@ -835,6 +855,7 @@ class FeishuStreamingAdapter(builtin.FeishuAdapter):  # type: ignore[misc]
 
 
 async def standalone_send(
+    builtin: Any,
     config: Any,
     chat_id: str,
     content: str,

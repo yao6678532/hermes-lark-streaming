@@ -17,7 +17,7 @@ async def reasoning_projection_checks(adapter: Any) -> dict[str, bool]:
 
     from hermes_lark_streaming.streaming.segments import SegmentType
 
-    source = SessionSource(platform=Platform.FEISHU, chat_id="reasoning-projection-chat", user_id="owner")
+    source = SessionSource(platform=Platform("feishu"), chat_id="reasoning-projection-chat", user_id="owner")
     renderer = GatewayTurnPersistenceMixin()
     renderer._show_reasoning = True
     counter = 0

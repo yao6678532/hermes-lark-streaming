@@ -11,7 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
-def run_platform_probe() -> dict[str, Any]:
+def run_platform_probe(official_feishu: Path | None = None) -> dict[str, Any]:
     from gateway.platform_registry import platform_registry
     from hermes_cli.plugins import get_plugin_manager
     from hermes_constants import get_hermes_home
@@ -21,6 +21,10 @@ def run_platform_probe() -> dict[str, Any]:
     directory = home / "plugins"
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "hermes-lark-streaming").symlink_to(plugin, target_is_directory=True)
+    feishu_key = "platforms/feishu"
+    if official_feishu is not None:
+        (directory / "feishu").symlink_to(official_feishu, target_is_directory=True)
+        feishu_key = "feishu"
     provider = directory / "audit-offline-model"
     provider.mkdir()
     (provider / "plugin.yaml").write_text('name: audit-offline-model\nversion: "0.0.1"\nkind: standalone\n')
@@ -34,7 +38,7 @@ def register(ctx):
     ctx.register_middleware("llm_execution", respond)
 """)
     (home / "config.yaml").write_text(
-        "plugins:\n  enabled: [platforms/feishu, hermes-lark-streaming, audit-offline-model]\n"
+        f"plugins:\n  enabled: [{feishu_key}, hermes-lark-streaming, audit-offline-model]\n"
         "  hook_callback_timeout: 5\n  stream_reasoning_deltas: true\n"
         "streaming:\n  enabled: true\nfeishu:\n  app_id: offline-app\n  app_secret: offline-secret\n"
         "display:\n  platforms:\n    feishu:\n      show_reasoning: true\n"
@@ -57,6 +61,11 @@ def register(ctx):
     assert provider_module is not None
     checks = asyncio.run(exercise(entry.adapter_factory, provider_module))
     checks["gateway_first_import_with_default_threaded_plugin_loader"] = True
+    if official_feishu is not None:
+        official = manager._plugins["feishu"]
+        assert official.enabled and official.module is not None
+        assert entry.adapter_factory._feishu.__package__ == official.module.__name__
+        checks["official_feishu_loads_before_streaming_factory"] = True
     from hermes_cli.config import read_raw_config, save_config
 
     from hermes_lark_streaming.migration import prepare_config
@@ -107,7 +116,7 @@ async def exercise(factory: Any, provider: Any) -> dict[str, bool]:
     client.reply_card_by_id.side_effect = lambda *_a, **_kw: f"offline-message-{next(counter)}"
     client.send_card_id_to_chat.side_effect = lambda *_a, **_kw: f"offline-static-{next(counter)}"
     adapter.cards._client = client
-    source = SessionSource(platform=Platform.FEISHU, chat_id="native-chat", user_id="native-owner")
+    source = SessionSource(platform=Platform("feishu"), chat_id="native-chat", user_id="native-owner")
     event = MessageEvent(text="Offline native turn", message_id="native-inbound", source=source)
     key = adapter._event_session_key(event)
     await adapter.on_processing_start(event)
@@ -210,7 +219,8 @@ async def exercise(factory: Any, provider: Any) -> dict[str, bool]:
         from agent.display import get_tool_emoji
         from agent.i18n import t
         from gateway.platforms.base import SendResult
-        from plugins.platforms.feishu.adapter import FeishuAdapter
+
+        FeishuAdapter = adapter._feishu.FeishuAdapter
 
         native = AsyncMock(return_value=SendResult(success=True, message_id="native-notice"))
         with patch.object(FeishuAdapter, "send", new=native):
@@ -284,9 +294,10 @@ async def boundary_checks(adapter: Any, client: Any) -> dict[str, bool]:
     from gateway.session_context import clear_session_vars, set_session_vars
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
     from hermes_cli.lifecycle import invoke_hook
-    from plugins.platforms.feishu.adapter import FeishuAdapter
 
-    source = SessionSource(platform=Platform.FEISHU, chat_id="boundary-chat", user_id="boundary-owner")
+    FeishuAdapter = adapter._feishu.FeishuAdapter
+
+    source = SessionSource(platform=Platform("feishu"), chat_id="boundary-chat", user_id="boundary-owner")
     checks: dict[str, bool] = {}
 
     async def start(ident: str) -> tuple[Any, str, Any]:
@@ -526,7 +537,7 @@ async def clarify_and_static_checks(adapter: Any, client: Any) -> dict[str, bool
     raw["streaming"]["progress_mode"] = "card"
     config_path.write_text(json.dumps(raw))
     adapter.cards._cfg._raw = raw
-    source = SessionSource(platform=Platform.FEISHU, chat_id="clarify-chat", user_id="clarify-owner")
+    source = SessionSource(platform=Platform("feishu"), chat_id="clarify-chat", user_id="clarify-owner")
     event = MessageEvent(text="Offline clarify", message_id="clarify-inbound", source=source)
     await adapter.on_processing_start(event)
     key = adapter._event_session_key(event)
@@ -605,12 +616,12 @@ async def clarify_and_static_checks(adapter: Any, client: Any) -> dict[str, bool
         media_sender = AsyncMock(return_value={"success": True, "message_id": "media-id"})
         with (
             patch("hermes_lark_streaming.native_adapter.FeishuClient", return_value=client),
-            patch(
-                "hermes_lark_streaming.native_adapter.builtin._standalone_send",
-                new=media_sender,
+            patch.object(
+                adapter._feishu, "_standalone_send", new=media_sender,
             ),
         ):
             standalone = await standalone_send(
+                adapter._feishu,
                 adapter.config,
                 source.chat_id,
                 "Offline cron body",
@@ -741,7 +752,11 @@ async def profile_isolation_checks(primary: Any, primary_client: Any) -> dict[st
         Path(__file__).resolve().parent.parent, target_is_directory=True
     )
     config = json.loads(json.dumps(primary.cards._cfg._reload()))
-    config["plugins"]["enabled"] = ["platforms/feishu", "hermes-lark-streaming"]
+    official_feishu = primary.cards._profile_home / "plugins/feishu"
+    if official_feishu.exists():
+        (home / "plugins/feishu").symlink_to(official_feishu.resolve(), target_is_directory=True)
+    feishu_key = "feishu" if official_feishu.exists() else "platforms/feishu"
+    config["plugins"]["enabled"] = [feishu_key, "hermes-lark-streaming"]
     config["feishu"] = {"app_id": "offline-b", "app_secret": "offline-secret-b"}
     (home / "config.yaml").write_text(json.dumps(config))
     token = set_hermes_home_override(home)
@@ -760,6 +775,8 @@ async def profile_isolation_checks(primary: Any, primary_client: Any) -> dict[st
     finally:
         reset_secret_scope(secret_token)
         reset_hermes_home_override(token)
+    if official_feishu.exists():
+        assert secondary._feishu is not primary._feishu
     assert secondary.cards is not primary.cards
     assert secondary._app_id == "offline-b"
     client = MagicMock(spec=FeishuClient)
@@ -780,7 +797,7 @@ async def profile_isolation_checks(primary: Any, primary_client: Any) -> dict[st
     async def run(adapter: Any, text: str) -> None:
         home_token = set_hermes_home_override(adapter.cards._profile_home)
         secret_token = set_secret_scope(build_profile_secret_scope(adapter.cards._profile_home))
-        source = SessionSource(platform=Platform.FEISHU, chat_id="same-profile-chat", user_id="same-owner")
+        source = SessionSource(platform=Platform("feishu"), chat_id="same-profile-chat", user_id="same-owner")
         event = MessageEvent(text="Profile isolation", source=source, message_id="same-profile-message")
         session_tokens = None
         try:
@@ -828,11 +845,12 @@ async def stability_checks(adapter: Any, client: Any) -> dict[str, bool]:
     from gateway.config import Platform
     from gateway.platforms.event import MessageEvent, ProcessingOutcome
     from gateway.session import SessionSource
-    from plugins.platforms.feishu.adapter import FeishuAdapter
+
+    FeishuAdapter = adapter._feishu.FeishuAdapter
 
     from hermes_lark_streaming.streaming.session import SessionState
 
-    source = SessionSource(platform=Platform.FEISHU, chat_id="command-chat", user_id="command-owner")
+    source = SessionSource(platform=Platform("feishu"), chat_id="command-chat", user_id="command-owner")
     event = MessageEvent(text="/status", message_id="command-inbound", source=source)
     await adapter.on_processing_start(event)
     result = await adapter.send(source.chat_id, "Ordinary command response", metadata={"notify": True})
@@ -869,7 +887,7 @@ async def stability_checks(adapter: Any, client: Any) -> dict[str, bool]:
     turns = []
     ids = []
     for i in range(3):
-        src = SessionSource(platform=Platform.FEISHU, chat_id=f"shutdown-{i}", user_id="owner")
+        src = SessionSource(platform=Platform("feishu"), chat_id=f"shutdown-{i}", user_id="owner")
         evt = MessageEvent(text="work", message_id=f"shutdown-in-{i}", source=src)
         key = adapter._event_session_key(evt)
         turn = adapter.bridge.admit(evt, key)
@@ -895,7 +913,7 @@ async def stability_checks(adapter: Any, client: Any) -> dict[str, bool]:
         await asyncio.Event().wait()
 
     client.cardkit_create.side_effect = creating
-    src = SessionSource(platform=Platform.FEISHU, chat_id="creating", user_id="owner")
+    src = SessionSource(platform=Platform("feishu"), chat_id="creating", user_id="owner")
     evt = MessageEvent(text="work", message_id="shutdown-creating", source=src)
     turn = adapter.bridge.admit(evt, adapter._event_session_key(evt))
     adapter.cards.on_message_started(message_id=turn.message_id, chat_id=turn.chat_id, session_key=turn.session_key)
@@ -957,12 +975,12 @@ async def reconnect_checks(retired: Any) -> dict[str, bool]:
     from types import SimpleNamespace
 
     from gateway.config import PlatformConfig
-    from plugins.platforms.feishu.adapter import FeishuAdapter
 
     from hermes_lark_streaming.card_mutations import MUTATION_SCOPE
     from hermes_lark_streaming.feishu import FeishuClient, FeishuClientConfig
     from hermes_lark_streaming.native_hooks import ACTIVE
 
+    FeishuAdapter = retired._feishu.FeishuAdapter
     registry = retired.cards._card_mutations
     old_client = FeishuClient(FeishuClientConfig("offline", "offline"), mutations=registry)
     lock = registry.state("reconnect-card").lock

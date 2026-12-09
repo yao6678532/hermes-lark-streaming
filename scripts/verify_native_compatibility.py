@@ -199,7 +199,12 @@ def prepare_legacy_fixture(source: Path, destination: Path) -> None:
             raise RuntimeError(f"Historical fixture preparation failed: {result.stderr[-3000:]}")
 
 
-def worker(source: Path, probe: str = "baseline", expected_revision: str = TARGET_REVISION) -> dict[str, Any]:
+def worker(
+    source: Path,
+    probe: str = "baseline",
+    expected_revision: str = TARGET_REVISION,
+    official_feishu: Path | None = None,
+) -> dict[str, Any]:
     import socket
 
     warnings.simplefilter("always", RuntimeWarning)
@@ -229,7 +234,7 @@ def worker(source: Path, probe: str = "baseline", expected_revision: str = TARGE
         elif probe == "platform":
             from native_platform_probe import run_platform_probe
 
-            platform = run_platform_probe()
+            platform = run_platform_probe(official_feishu)
         elif probe == "tool-receipts":
             from native_review_receipt_probe import run_receipt_probe
 
@@ -275,6 +280,7 @@ def main() -> int:
     parser.add_argument(
         "--fixture-source", type=Path, help="Local Hermes git repository containing pinned legacy fixtures",
     )
+    parser.add_argument("--official-feishu", type=Path, help="Path to the official Feishu plugin for Olympus")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     source = args.source.resolve()
@@ -292,7 +298,9 @@ def main() -> int:
             or Path(os.environ.get("HERMES_HOME", "")).resolve() != Path(worker_root).resolve() / ".hermes"
         ):
             parser.error("Internal worker requires the parent's disposable HOME")
-        print(RESULT_PREFIX + json.dumps(worker(source, args.probe, args.expected_revision), ensure_ascii=False))
+        print(RESULT_PREFIX + json.dumps(
+            worker(source, args.probe, args.expected_revision, args.official_feishu), ensure_ascii=False,
+        ))
         return 0
     plugin = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="hls-native-audit-") as directory:
@@ -310,9 +318,14 @@ def main() -> int:
             if args.fixture_source is None:
                 parser.error("--probe regression requires --fixture-source")
             env["HLS_AUDIT_FIXTURE_SOURCE"] = str(args.fixture_source.resolve())
+        worker_args = [
+            sys.executable, str(Path(__file__).resolve()), "--source", str(source), "--worker", "--probe", args.probe,
+            "--expected-revision", args.expected_revision,
+        ]
+        if args.official_feishu:
+            worker_args.extend(("--official-feishu", str(args.official_feishu.resolve())))
         result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "--source", str(source), "--worker", "--probe", args.probe,
-             "--expected-revision", args.expected_revision],
+            worker_args,
             cwd=source, env=env, capture_output=True, text=True, timeout=600 if args.probe == "regression" else 90,
         )
         if result.returncode:

@@ -1,9 +1,12 @@
 name: hermes-lark-streaming
 label: Feishu streaming cards
 kind: standalone
-version: 0.12.0
+version: 0.12.1
 description: Native Feishu adapter with the existing Hermes Lark streaming card design.
 requires_hermes: ">=0.23.1"
+requires_plugins:
+  - id: feishu
+    version_range: ">=2,<3"
 provides_hooks:
   - on_session_start
   - pre_api_request

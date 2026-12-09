@@ -70,7 +70,7 @@ async def choice_result_checks(adapter: Any) -> dict[str, bool]:
             patch.object(adapter, "_feishu_send_with_retry", new=AsyncMock(side_effect=create)),
             patch.object(adapter, "_run_blocking", new=AsyncMock(side_effect=lambda fn, *args: fn(*args))),
             patch.object(adapter, "send", new=extra),
-            patch.object(adapter, "_is_interactive_operator_authorized", return_value=True),
+            patch.object(adapter, "_is_sender_authorized", return_value=True),
             patch.object(adapter, "_get_cached_sender_name", return_value="ou_should_not_appear"),
         ):
             # Use the real host setting applier, with only its write/agent edges

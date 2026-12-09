@@ -42,7 +42,6 @@ CALLS: dict[str, dict[str, Any]] = {
         "session_key": "",
         "extra_state": {},
     },
-    "_validate_card_action": {"event": None, "state": {}, "label": "approval", "ident": 0},
     "_handle_approval_card_action": {"event": None, "action_value": {}, "loop": None},
     "_handle_choice_picker_card_action": {"event": None, "action_value": {}, "loop": None},
     "_apply_choice_picker_selection": {"state": {}, "value": ""},
@@ -55,8 +54,16 @@ STATIC_CALLS: dict[str, dict[str, Any]] = {
 }
 
 
-def adapter_contract_errors(base: Any) -> list[str]:
+def adapter_contract_errors(base: Any, module: Any = None) -> list[str]:
     errors: list[str] = []
+    validator = getattr(module, "validate_card_action", None) or getattr(base, "_validate_card_action", None)
+    if not callable(validator):
+        errors.append("Feishu card-action validator missing")
+    else:
+        try:
+            inspect.signature(validator).bind(None, event=None, state={}, label="approval", ident=0)
+        except (TypeError, ValueError) as error:
+            errors.append(f"Feishu card-action validator: {error}")
     for name, arguments in CALLS.items():
         method = getattr(base, name, None)
         if not callable(method):

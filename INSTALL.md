@@ -1,8 +1,9 @@
 # Native installation — hermes-lark-streaming
 
-This local migration uses Hermes v0.23.1, pinned to
-`3b421578588243f920886e6fe79a6faa87ea026e`. Earlier Hermes needs the retained
-legacy plugin and environment; the new runtime does not inject hooks.
+Hermes Agent v1.0.0 (Olympus) uses the official `feishu` plugin as the
+underlying adapter. Install and enable it in each Feishu profile before enabling
+`hermes-lark-streaming`. The streaming adapter also supports the bundled Feishu
+implementation in Hermes v0.23.1 and v0.23.2.
 
 ## Install
 
@@ -14,6 +15,12 @@ For an existing injected installation, run the retained old plugin's `uninstall`
 (or the new CLI's `legacy-clean`) using the old environment before upgrading
 Hermes. Verify the six cleaned source files equal the old Git baseline. Cleanup
 removes plugin markers; never copy historical whole-file backups over core files.
+
+On Olympus, install the official Feishu dependency in each Feishu profile:
+
+```bash
+hermes -p <profile> plugins install feishu --enable --yes-deps
+```
 
 Install the reviewed committed local tree through the official manager:
 
@@ -52,7 +59,7 @@ hermes plugins disable hermes-lark-streaming
 hermes plugins remove hermes-lark-streaming
 ```
 
-Disabling restores the built-in Feishu adapter after restart. It does not delete
+Disabling restores the underlying Hermes Feishu adapter after restart. It does not delete
 bot credentials, sessions or Cron destinations. Update with the plugin manager
 from a reviewed commit; rerun the fixed-host contract tests before host upgrades.
 

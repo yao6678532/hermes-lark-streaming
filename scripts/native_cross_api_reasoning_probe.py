@@ -21,7 +21,7 @@ async def cross_api_reasoning_checks(adapter: Any, provider: Any) -> dict[str, b
 
     from hermes_lark_streaming.streaming.segments import SegmentType
 
-    source = SessionSource(platform=Platform.FEISHU, chat_id="cross-api-reasoning-chat", user_id="owner")
+    source = SessionSource(platform=Platform("feishu"), chat_id="cross-api-reasoning-chat", user_id="owner")
     renderer = GatewayTurnPersistenceMixin()
     renderer._show_reasoning = True
     checks: dict[str, bool] = {}

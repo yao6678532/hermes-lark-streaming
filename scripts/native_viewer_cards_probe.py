@@ -20,7 +20,6 @@ async def viewer_card_checks(adapter: Any, provider: Any) -> dict[str, bool]:
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
     from hermes_cli.lifecycle import invoke_hook
     from openai.types.chat import ChatCompletion
-    from plugins.platforms.feishu.adapter import FeishuAdapter
     from run_agent import AIAgent
 
     from hermes_lark_streaming.agent_status import conversation_key
@@ -44,7 +43,7 @@ async def viewer_card_checks(adapter: Any, provider: Any) -> dict[str, bool]:
 
     def make() -> tuple[Any, Any, str]:
         number = next(seq)
-        source = SessionSource(platform=Platform.FEISHU, chat_id=f"viewer-chat-{number}", user_id="owner",
+        source = SessionSource(platform=Platform("feishu"), chat_id=f"viewer-chat-{number}", user_id="owner",
                                message_id="om_old_feishu_message", thread_id="om_topic_root" if number == 0 else None)
         event = MessageEvent(text="Offline app continuation", message_id=f"app-admission-{number}", source=source)
         key = adapter._event_session_key(event)
@@ -75,7 +74,7 @@ async def viewer_card_checks(adapter: Any, provider: Any) -> dict[str, bool]:
         assert ref is not None and ref.finalized and ref.card_snapshot
         return ref.card_snapshot
 
-    with patch.object(FeishuAdapter, "send", new=native), \
+    with patch.object(adapter._feishu.FeishuAdapter, "send", new=native), \
             patch.object(adapter, "_record_delivery_obligation", new=recorded), \
             patch.object(adapter, "_finalize_delivery_obligation", new=settled):
         # Reproduce the app path: NO on_processing_start or on_processing_complete.

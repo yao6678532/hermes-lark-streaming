@@ -29,6 +29,8 @@ def native_status() -> dict[str, Any]:
     compatible = not missing and callable(getattr(plugins.PluginContext, "register_platform", None)) and not residue
     interface_error = None
     if compatible:
+        manager = plugins.get_plugin_manager()
+        manager.discover_and_load()
         try:
             check_host()
         except (ImportError, RuntimeError) as error:
@@ -46,8 +48,6 @@ def native_status() -> dict[str, Any]:
     if compatible:
         from gateway.platform_registry import platform_registry  # type: ignore[import-not-found]
 
-        manager = plugins.get_plugin_manager()
-        manager.discover_and_load()
         entry = platform_registry.get("feishu")
         if entry is not None:
             factory = entry.adapter_factory
@@ -113,7 +113,7 @@ def main() -> int:
         return manager_command("remove", PLUGIN_NAME)
     from .native_plugin import check_host
 
-    check_host()
+    check_host(discover=True)
     source = Path(__file__).resolve().parent.parent
     dirty = subprocess.check_output(["git", "-C", str(source), "status", "--porcelain"], text=True)
     if dirty.strip():

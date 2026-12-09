@@ -23,12 +23,13 @@ def _buttons(value: Any) -> list[dict[str, Any]]:
 async def command_card_checks(adapter: Any) -> dict[str, bool]:
     from lark_oapi.core.json import JSON
     from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTrigger
-    from plugins.platforms.feishu.adapter import FeishuAdapter, _load_lark_oapi
 
     from hermes_lark_streaming.native_context import profile_scope
     from hermes_lark_streaming.native_contract import adapter_contract_errors
 
-    assert _load_lark_oapi(), "The native callback SDK must really be importable"
+    builtin = adapter._feishu
+    FeishuAdapter = builtin.FeishuAdapter
+    assert builtin._load_lark_oapi(), "The native callback SDK must really be importable"
     chat = "command-ui-chat"
     tasks: list[asyncio.Task[Any]] = []
     original_client = adapter._client
@@ -75,7 +76,7 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
             patch.object(adapter, "_run_blocking", new=AsyncMock(side_effect=lambda fn, *args: fn(*args))),
             patch.object(adapter, "send", new=AsyncMock()) as extra_send,
             patch.object(
-                adapter, "_is_interactive_operator_authorized", side_effect=lambda user, **_kw: user == "owner"
+                adapter, "_is_sender_authorized", side_effect=lambda user, *_args: user == "owner"
             ),
             patch.object(adapter, "_get_cached_sender_name", return_value="Owner"),
             patch.object(adapter, "_write_update_prompt_response") as persist,
@@ -214,14 +215,15 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
                     answer="n", user_name="Owner"
                 ) == FeishuAdapter._build_resolved_update_prompt_card(answer="n", user_name="Owner")
             checks["disabled_streaming_retains_builtin_command_card_json"] = True
-            assert not adapter_contract_errors(FeishuAdapter)
+            assert not adapter_contract_errors(FeishuAdapter, builtin)
             with patch.object(FeishuAdapter, "_picker_card", new=None):
-                assert "FeishuAdapter._picker_card missing" in adapter_contract_errors(FeishuAdapter)
+                assert "FeishuAdapter._picker_card missing" in adapter_contract_errors(FeishuAdapter, builtin)
             with patch.object(FeishuAdapter, "_handle_choice_picker_card_action", new=None):
                 missing = "FeishuAdapter._handle_choice_picker_card_action missing"
-                assert missing in adapter_contract_errors(FeishuAdapter)
+                assert missing in adapter_contract_errors(FeishuAdapter, builtin)
             with patch.object(FeishuAdapter, "_apply_choice_picker_selection", new=None):
-                assert "FeishuAdapter._apply_choice_picker_selection missing" in adapter_contract_errors(FeishuAdapter)
+                missing = "FeishuAdapter._apply_choice_picker_selection missing"
+                assert missing in adapter_contract_errors(FeishuAdapter, builtin)
             checks["command_card_builder_contract_detects_host_removal"] = True
             original_builder = FeishuAdapter._picker_card
 
@@ -229,7 +231,7 @@ async def command_card_checks(adapter: Any) -> dict[str, bool]:
                 return original_builder(header, template, body, actions=actions)
 
             with patch.object(FeishuAdapter, "_picker_card", new=instance_builder):
-                assert not adapter_contract_errors(FeishuAdapter)
+                assert not adapter_contract_errors(FeishuAdapter, builtin)
                 assert adapter._picker_card("Choice", "blue", "Body", actions=[])["schema"] == "2.0"
             checks["command_card_builder_accepts_compatible_instance_binding"] = True
         return checks
